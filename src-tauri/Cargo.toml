@@ -1,6 +1,6 @@
 [package]
 name = "dispatcher"
-version = "0.3.218"
+version = "0.3.219"
 edition = "2021"
 
 [[bin]]
