@@ -33,6 +33,20 @@ export interface RendererHeartbeatDetails {
 }
 
 /**
+ * What went wrong, as words. Backend commands reject with `{ message }`, which
+ * a template string turns into "[object Object]".
+ */
+export function describeCommandError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
+    return (error as { message: string }).message;
+  }
+  return String(error);
+}
+
+/**
  * Per terminal, while it is being created: everything sent to it since, in
  * order. Gone once the create and whatever queued behind it have finished.
  *

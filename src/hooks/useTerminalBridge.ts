@@ -8,6 +8,7 @@ import { readText as readClipboardText, writeText as writeClipboardText } from "
 import { open } from "@tauri-apps/plugin-shell";
 import {
   createTerminal as createPty,
+  describeCommandError,
   writeTerminal,
   resizeTerminal,
   warmPool,
@@ -2555,7 +2556,7 @@ function ensureTerminalBackend(terminalId: string, cwd?: string) {
         warmPool(1).catch(() => {});
       })
       .catch((err) => {
-        instance.xterm.write(`\r\nError creating terminal: ${err}\r\n`);
+        instance.xterm.write(`\r\nError creating terminal: ${describeCommandError(err)}\r\n`);
       });
   }
 

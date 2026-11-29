@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke as tauriInvoke, type Channel } from "@tauri-apps/api/core";
-import { closeTerminal, createTerminal, resizeTerminal, writeTerminal } from "../tauriCommands";
+import { closeTerminal, createTerminal, describeCommandError, resizeTerminal, writeTerminal } from "../tauriCommands";
 import type { TerminalOutputPayload } from "../tauriCommands";
 
 // Mocked for every test in src/test/setup.ts.
@@ -78,5 +78,13 @@ describe("sends to a terminal being created", () => {
     invoke.mockClear();
     void writeTerminal("t1", "now");
     expect(sent()).toEqual(["write:now"]);
+  });
+});
+
+describe("describeCommandError", () => {
+  it("gives the message a backend command rejected with, not [object Object]", () => {
+    expect(describeCommandError({ message: "daemon did not answer" })).toBe("daemon did not answer");
+    expect(describeCommandError(new Error("boom"))).toBe("boom");
+    expect(describeCommandError("plain")).toBe("plain");
   });
 });

@@ -33,10 +33,16 @@ use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 /// How long to wait for a freshly spawned daemon to publish its endpoint.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// For requests that are waited on: starting a shell, listing terminals. Only
-/// ever waited on off the main thread. Generous, because the daemon answers one
-/// connection's requests in turn, and on launch dozens of terminals reattach at
-/// once, each replaying what it missed.
+/// ever waited on off the main thread. Counted from the last thing the daemon
+/// sent rather than from when the request went out: the daemon answers one
+/// connection's requests in turn, and when a window loads every terminal
+/// reattaches at once, each replaying what it missed. The last ones wait behind
+/// all of that while the daemon is plainly busy, not stuck.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How many timeouts a request may wait in all, as long as the daemon keeps
+/// sending. A wedged daemon can still stream output from its shells, so being
+/// heard from cannot hold a request up for ever.
+const MAX_BUSY_WAIT_FACTOR: u32 = 6;
 /// The health check: listing terminals takes the lock every terminal operation
 /// needs, so it goes unanswered when the daemon is wedged even though its
 /// socket is perfectly fine. Asked on a connection of its own, so it is never
@@ -60,6 +66,8 @@ struct Connection {
     next_id: AtomicU64,
     /// The socket failed or closed; nothing more will be answered on it.
     closed: AtomicBool,
+    /// When the daemon last sent anything on this socket.
+    last_heard: Mutex<Instant>,
     /// When a request first went unanswered. Cleared once a probe gets an
     /// answer; while set, ordinary requests fail without waiting.
     stalled_since: Mutex<Option<Instant>>,
@@ -85,6 +93,7 @@ impl Connection {
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            last_heard: Mutex::new(Instant::now()),
             stalled_since: Mutex::new(None),
             owner: OnceLock::new(),
         });
@@ -133,16 +142,27 @@ impl Connection {
             return Err(PtyError::from(format!("terminal daemon stopped reading: {}", err)));
         }
 
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(message)) => Err(PtyError::from(message)),
-            Err(RecvTimeoutError::Timeout) => {
+        let sent_at = Instant::now();
+        let give_up_at = sent_at + timeout * MAX_BUSY_WAIT_FACTOR;
+        loop {
+            let heard = (*self.last_heard.lock().unwrap()).max(sent_at);
+            let deadline = (heard + timeout).min(give_up_at);
+            let now = Instant::now();
+            if now >= deadline {
                 self.pending.lock().unwrap().remove(&id);
                 self.stalled_since.lock().unwrap().get_or_insert_with(Instant::now);
-                Err(PtyError::from("daemon did not answer".to_string()))
+                return Err(PtyError::from("daemon did not answer".to_string()));
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(PtyError::from("terminal daemon connection is closed".to_string()))
+            match rx.recv_timeout(deadline - now) {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(message)) => return Err(PtyError::from(message)),
+                // Look again: the daemon may have said something meanwhile.
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(PtyError::from(
+                        "terminal daemon connection is closed".to_string(),
+                    ));
+                }
             }
         }
     }
@@ -209,6 +229,7 @@ fn spawn_reader(
         let reader = BufReader::new(stream);
         for line in reader.lines() {
             let Ok(line) = line else { break };
+            *connection.last_heard.lock().unwrap() = Instant::now();
             let Ok(message) = serde_json::from_str::<Message>(&line) else {
                 continue;
             };
@@ -268,10 +289,13 @@ fn spawn_reader(
             }
         }
 
-        let _ = crate::debug_log::append_debug_log(&format!(
-            "[backend:daemon_client] daemon connection closed pid={}",
-            connection.endpoint.pid
-        ));
+        // Not when this app closed it itself, as every health-check probe does.
+        if !connection.closed.load(Ordering::Acquire) {
+            let _ = crate::debug_log::append_debug_log(&format!(
+                "[backend:daemon_client] daemon connection closed pid={}",
+                connection.endpoint.pid
+            ));
+        }
         connection.close();
         if let Some(owner) = connection.owner.get().and_then(Weak::upgrade) {
             owner.start_health_check();
@@ -884,6 +908,70 @@ mod tests {
         }
         client.write_terminal("t1", "c").unwrap();
         assert_eq!(client.live_terminal_ids().unwrap(), Vec::<String>::new());
+    }
+
+    /// Streams output for `busy_for` before answering anything -- a daemon
+    /// replaying other terminals' backlogs ahead of this request -- or for
+    /// ever, never answering, when `busy_for` is `None`.
+    fn busy_daemon(busy_for: Option<Duration>) -> Endpoint {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let envelope: Envelope = serde_json::from_str(&line).unwrap();
+                let started = Instant::now();
+                while busy_for.map_or(true, |busy_for| started.elapsed() < busy_for) {
+                    let mut output = serde_json::to_string(&Message::Output {
+                        terminal_id: "other".into(),
+                        data: "replay".into(),
+                    })
+                    .unwrap();
+                    output.push('\n');
+                    if writer.write_all(output.as_bytes()).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let mut reply = serde_json::to_string(&Message::Ok {
+                    id: envelope.id,
+                    value: serde_json::json!([]),
+                })
+                .unwrap();
+                reply.push('\n');
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        Endpoint {
+            port,
+            token: "token".into(),
+            pid: 0,
+        }
+    }
+
+    #[test]
+    fn a_request_waits_while_the_daemon_is_busy_sending() {
+        let timeout = Duration::from_millis(300);
+        let connection = open(&busy_daemon(Some(timeout * 3)));
+        assert_eq!(
+            connection.request(Request::ListLiveTerminals, timeout).unwrap(),
+            serde_json::json!([])
+        );
+        assert!(!connection.is_stalled());
+    }
+
+    #[test]
+    fn a_daemon_that_only_ever_sends_output_still_times_out() {
+        let timeout = Duration::from_millis(200);
+        let connection = open(&busy_daemon(None));
+        let started = Instant::now();
+        assert!(connection.request(Request::ListLiveTerminals, timeout).is_err());
+        assert!(started.elapsed() < timeout * MAX_BUSY_WAIT_FACTOR + Duration::from_millis(300));
+        assert!(connection.is_stalled());
     }
 
     #[test]

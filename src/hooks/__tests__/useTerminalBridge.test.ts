@@ -145,6 +145,7 @@ vi.mock("@tauri-apps/api/core", () => {
 
 vi.mock("../../lib/tauriCommands", () => ({
   createTerminal: createTerminalMock,
+  describeCommandError: (error: unknown) => String((error as { message?: string })?.message ?? error),
   writeTerminal: writeTerminalMock,
   resizeTerminal: resizeTerminalMock,
   warmPool: warmPoolMock,
