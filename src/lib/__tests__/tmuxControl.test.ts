@@ -1129,7 +1129,7 @@ describe("tmuxControl", () => {
 
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      "capture-pane -p -e -C -a -q -t %1\n"
+      "capture-pane -p -e -C -t %1\n"
     );
 
     routeTmuxTransportOutput(
@@ -1642,7 +1642,7 @@ describe("tmuxControl", () => {
     );
     expect(writeTerminalMock).not.toHaveBeenCalledWith(
       transportTerminalId,
-      "capture-pane -p -e -C -a -q -t %1\n"
+      "capture-pane -p -e -C -t %1\n"
     );
   });
 

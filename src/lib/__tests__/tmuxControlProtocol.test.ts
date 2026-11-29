@@ -194,9 +194,17 @@ describe("tmuxControlProtocol", () => {
     expect(buildTmuxPaneCaptureCommand({ paneId: "%3", includeHistory: false })).toBe(
       "capture-pane -p -e -C -t %3"
     );
+  });
+
+  it("captures a pane on the alternate screen as it stands", () => {
+    // Plain: tmux returns the screen the pane is showing. `-a` would be the
+    // normal screen behind it, and `-S` that screen's scrollback.
     expect(buildTmuxPaneCaptureCommand({ paneId: "%3", alternateScreen: true })).toBe(
-      "capture-pane -p -e -C -a -q -t %3"
+      "capture-pane -p -e -C -t %3"
     );
+    expect(
+      buildTmuxPaneCaptureCommand({ paneId: "%3", alternateScreen: true, historySize: 42 })
+    ).toBe("capture-pane -p -e -C -t %3");
   });
 
   it("builds new-window commands that preserve the current title", () => {

@@ -94,9 +94,14 @@ export function buildTmuxPaneCaptureCommand(options: {
   historySize?: number;
 }): string {
   const flags = ["-p", "-e", "-C"];
-  if (options.alternateScreen) {
-    flags.push("-a", "-q");
-  } else if (options.includeHistory !== false) {
+  // A pane on the alternate screen is captured with no flag for it: a plain
+  // capture returns whichever screen the pane is showing. `-a` asks for the
+  // other one, the normal screen tmux put aside when the program switched --
+  // the shell prompt it was started from. Repainting from that drew the shell
+  // over a full-screen program every few seconds, and a program that only
+  // redraws the rows it changed never painted most of it back. Nor is there
+  // history to ask for: `-S` there reaches the normal screen's scrollback.
+  if (!options.alternateScreen && options.includeHistory !== false) {
     const historyLines = resolveTmuxCaptureHistoryLines(options.historySize);
     if (historyLines > 0) {
       flags.push("-S", `-${historyLines}`);
