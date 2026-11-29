@@ -19,12 +19,14 @@ import {
   buildTmuxReplicaPaneStateCommand,
   buildTmuxWindowSnapshotCommand,
   computeCaptureRetryDelayMs,
+  countMissingCaptureRows,
   encodeTmuxSendKeysHex,
   normalizeTmuxPasteBufferText,
   parseTmuxPaneSnapshot,
   parseTmuxReplicaPaneState,
   parseTmuxWindowSnapshot,
   quoteTmuxCommandArgument,
+  resolveTmuxCaptureHistoryLines,
   type TmuxPaneSnapshot,
   type TmuxReplicaPaneState,
   type TmuxWindowSnapshot,
@@ -3838,16 +3840,34 @@ async function sendCommand(
   });
 }
 
-function parsePaneCursorLine(line: string): { cursorX: number; cursorY: number } | null {
-  const [cursorXRaw, cursorYRaw] = line.split("\t");
+interface PaneCursorReading {
+  cursorX: number;
+  cursorY: number;
+  /**
+   * tmux's history size and the pane's height, from a query that ran in the
+   * same drain as the capture it is for. Null from any other source: both can
+   * change with no output to say so -- a cleared history, a resize, another
+   * client -- so a remembered pair is not known to describe the capture.
+   */
+  geometry: { historySize: number; height: number } | null;
+}
+
+function parsePaneCursorLine(line: string): PaneCursorReading | null {
+  const [cursorXRaw, cursorYRaw, historySizeRaw, heightRaw] = line.split("\t");
   const cursorX = Number.parseInt(cursorXRaw ?? "", 10);
   const cursorY = Number.parseInt(cursorYRaw ?? "", 10);
   if (!Number.isFinite(cursorX) || !Number.isFinite(cursorY)) {
     return null;
   }
+  const historySize = Number.parseInt(historySizeRaw ?? "", 10);
+  const height = Number.parseInt(heightRaw ?? "", 10);
   return {
     cursorX: Math.max(0, cursorX),
     cursorY: Math.max(0, cursorY),
+    geometry:
+      Number.isFinite(historySize) && Number.isFinite(height) && height > 0
+        ? { historySize: Math.max(0, historySize), height }
+        : null,
   };
 }
 
@@ -3934,10 +3954,16 @@ function buildPaneReplayOutput(options: {
  */
 function beginPaneCursorQuery(
   session: TmuxControlSession,
-  pane: TmuxPaneState
+  pane: TmuxPaneState,
+  options?: {
+    // Ask even when the cursor is known: the reply also says how much history
+    // the pane has and how tall it is, which a capture reaching into
+    // scrollback needs from its own drain.
+    always?: boolean;
+  }
 ): Promise<string[]> | null {
   ensurePaneHistoryCaptureState(pane);
-  if (!pane.cursorStaleSinceOutput) {
+  if (!pane.cursorStaleSinceOutput && !options?.always) {
     return null;
   }
 
@@ -3963,13 +3989,14 @@ async function resolvePaneCursorForCapture(
     // A cursor query the caller already queued via beginPaneCursorQuery.
     pendingCursorLines?: Promise<string[]> | null;
   }
-): Promise<{ cursorX: number; cursorY: number } | null> {
+): Promise<PaneCursorReading | null> {
   ensurePaneHistoryCaptureState(pane);
   const pendingCursorLines = options?.pendingCursorLines ?? null;
   if (!pendingCursorLines && !pane.cursorStaleSinceOutput) {
     return {
       cursorX: pane.cursorX,
       cursorY: pane.cursorY,
+      geometry: null,
     };
   }
 
@@ -4047,13 +4074,15 @@ async function resolvePaneCursorForCapture(
     return {
       cursorX: currentPane.cursorX,
       cursorY: currentPane.cursorY,
+      geometry: null,
     };
   }
 
   currentPane.cursorX = parsed.cursorX;
   currentPane.cursorY = parsed.cursorY;
   currentPane.cursorStaleSinceOutput = false;
-  return parsed;
+  // Only a query queued ahead of the capture shares its drain.
+  return pendingCursorLines ? parsed : { ...parsed, geometry: null };
 }
 
 function clearInitialPaneCaptureQueue(session: TmuxControlSession) {
@@ -4300,6 +4329,10 @@ async function capturePaneFullContent(
     && !pane.alternateOn
     && pane.historySize <= pane.lastHistoryCaptureSize;
   const requestedHistorySize = useFallbackHistory ? undefined : pane.historySize;
+  // What the command below asks tmux for; the alternate screen has no history.
+  const requestedHistoryLines = pane.alternateOn
+    ? 0
+    : resolveTmuxCaptureHistoryLines(requestedHistorySize);
   debugLog(
     "tmux.capture",
     options.initial ? "initial pane content start" : "pane history refresh start",
@@ -4321,7 +4354,11 @@ async function capturePaneFullContent(
 
   try {
     // Queued ahead of the capture in the same drain; see beginPaneCursorQuery.
-    const pendingCursorLines = beginPaneCursorQuery(session, pane);
+    // Always, when the capture reaches into scrollback: the reply is what
+    // says where its history ends and its screen begins.
+    const pendingCursorLines = beginPaneCursorQuery(session, pane, {
+      always: requestedHistoryLines > 0,
+    });
     // Output that preceded the capture's %end is already inside the capture.
     let outputGenerationAtCapture = outputGeneration;
     const lines = await sendCommand(
@@ -4475,7 +4512,28 @@ async function capturePaneFullContent(
     }
 
     ensureTerminalFrontend(pane.terminalId);
-    const content = unescapeTmuxOutput(lines.join("\r\n"));
+    // Blank rows the server left off the end of the screen go back on, or the
+    // screen lands that many rows below the cursor's idea of it.
+    const missingRows = countMissingCaptureRows({
+      capturedLines: lines.length,
+      requestedHistoryLines,
+      historySize: cursor.geometry?.historySize,
+      paneHeight: cursor.geometry?.height,
+    });
+    if (missingRows > 0) {
+      debugLog("tmux.capture", "restore blank rows missing from capture", {
+        sessionId: session.id,
+        paneId: pane.paneId,
+        terminalId: pane.terminalId,
+        reason: options.reason,
+        missingRows,
+        lines: lines.length,
+        requestedHistoryLines,
+        historySize: cursor.geometry?.historySize ?? null,
+        paneHeight: cursor.geometry?.height ?? null,
+      });
+    }
+    const content = unescapeTmuxOutput(lines.join("\r\n")) + "\r\n".repeat(missingRows);
     const queued = queueTerminalOutput(
       pane.terminalId,
       buildPaneReplayOutput({
@@ -4502,10 +4560,15 @@ async function capturePaneFullContent(
     // Seed the screen this pane will be compared against. Without it the first
     // output after every launch has no baseline, so a spinner tick on each of
     // twenty-odd panes wakes its tab once for free. The viewport is the tail
-    // of a history capture: the command asked for exactly this many scrollback
-    // lines ahead of it.
-    if (requestedHistorySize !== undefined && lines.length > requestedHistorySize) {
-      const viewportLines = lines.slice(requestedHistorySize);
+    // of a history capture, after as much scrollback as tmux had of what was
+    // asked for -- which is less than asked once a program has cleared it. The
+    // number asked for stands in when tmux did not say how much it had.
+    const capturedHistoryLines =
+      cursor.geometry && requestedHistoryLines > 0
+        ? Math.min(requestedHistoryLines, cursor.geometry.historySize)
+        : requestedHistorySize;
+    if (capturedHistoryLines !== undefined && lines.length > capturedHistoryLines) {
+      const viewportLines = lines.slice(capturedHistoryLines);
       currentPane.viewportLines = viewportLines;
       currentPane.viewportSignature = hashViewportLines(viewportLines);
     }
@@ -7705,6 +7768,11 @@ function captureTmuxPaneForReplica(
   };
 
   let state: TmuxReplicaPaneState | null = null;
+  // The alternate screen has no scrollback to send, and asking for history
+  // there would return the normal screen's lines above it instead.
+  const replicaHistoryLines = pane.alternateOn
+    ? 0
+    : resolveTmuxCaptureHistoryLines(TMUX_REPLICA_HISTORY_LINES);
   // Queued together so tmux runs them in the same drain, with no pane output
   // in between to make the cursor disagree with the text.
   sendCommand(session, buildTmuxReplicaPaneStateCommand(pane.paneId), {
@@ -7716,16 +7784,15 @@ function captureTmuxPaneForReplica(
     session,
     buildTmuxPaneCaptureCommand({
       paneId: pane.paneId,
-      // The alternate screen has no scrollback to send, and asking for history
-      // there would return the normal screen's lines above it instead.
-      includeHistory: !pane.alternateOn,
-      historySize: TMUX_REPLICA_HISTORY_LINES,
+      includeHistory: replicaHistoryLines > 0,
+      historySize: replicaHistoryLines,
     }),
     {
       onSettle: (lines) => {
         finish(buildReplicaPaneReplay({
           lines,
           state,
+          requestedHistoryLines: replicaHistoryLines,
           fallbackHeight: pane.height,
           maxBytes,
         }));

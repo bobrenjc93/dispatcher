@@ -10,6 +10,7 @@ import {
   buildTmuxReplicaPaneStateCommand,
   buildTmuxWindowSnapshotCommand,
   computeCaptureRetryDelayMs,
+  countMissingCaptureRows,
   encodeTmuxSendKeysHex,
   normalizeTmuxPasteBufferText,
   parseTmuxPaneSnapshot,
@@ -181,7 +182,7 @@ describe("tmuxControlProtocol", () => {
       'list-panes -t @24 -F "#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}"'
     );
     expect(buildTmuxPaneCursorCommand("%3")).toBe(
-      'display-message -p -t %3 "#{cursor_x}\\t#{cursor_y}"'
+      'display-message -p -t %3 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"'
     );
     expect(buildTmuxPaneCaptureCommand({ paneId: "%3" })).toBe("capture-pane -p -e -C -S -50000 -t %3");
     expect(buildTmuxPaneCaptureCommand({ paneId: "%3", historySize: 42 })).toBe(
@@ -250,11 +251,55 @@ describe("computeCaptureRetryDelayMs", () => {
   });
 });
 
+describe("rows missing from a capture", () => {
+  it("counts the blank rows a server left off the end of the screen", () => {
+    // 1842 lines of scrollback and a 36-row screen whose last two rows are
+    // blank, from a server that trims them: 1876 lines where tmux sends 1878.
+    expect(
+      countMissingCaptureRows({
+        capturedLines: 1876,
+        requestedHistoryLines: 1994,
+        historySize: 1842,
+        paneHeight: 36,
+      })
+    ).toBe(2);
+  });
+
+  it("finds none in a capture that has every row", () => {
+    expect(
+      countMissingCaptureRows({ capturedLines: 136, requestedHistoryLines: 100, historySize: 400, paneHeight: 36 })
+    ).toBe(0);
+    expect(
+      countMissingCaptureRows({ capturedLines: 36, requestedHistoryLines: 50_000, historySize: 0, paneHeight: 36 })
+    ).toBe(0);
+  });
+
+  it("counts a wholly blank screen, and blank scrollback above it", () => {
+    expect(
+      countMissingCaptureRows({ capturedLines: 7, requestedHistoryLines: 10, historySize: 10, paneHeight: 24 })
+    ).toBe(27);
+  });
+
+  it("leaves a capture alone when it cannot tell", () => {
+    // The screen on its own is drawn from the top; short is fine.
+    expect(
+      countMissingCaptureRows({ capturedLines: 30, requestedHistoryLines: 0, historySize: 400, paneHeight: 36 })
+    ).toBe(0);
+    expect(
+      countMissingCaptureRows({ capturedLines: 30, requestedHistoryLines: 100, historySize: null, paneHeight: 36 })
+    ).toBe(0);
+    expect(
+      countMissingCaptureRows({ capturedLines: 30, requestedHistoryLines: 100, historySize: 400, paneHeight: undefined })
+    ).toBe(0);
+  });
+});
+
 describe("replica pane snapshots", () => {
   const normalState = {
     cursorX: 4,
     cursorY: 1,
     height: 2,
+    historySize: 1,
     alternateOn: false,
     cursorVisible: true,
     applicationCursorKeys: false,
@@ -263,16 +308,22 @@ describe("replica pane snapshots", () => {
 
   it("asks tmux for the cursor, screen and modes in one reply", () => {
     expect(buildTmuxReplicaPaneStateCommand("%3")).toBe(
-      'display-message -p -t %3 "#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}"'
+      'display-message -p -t %3 "#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}\\t#{history_size}"'
     );
-    expect(parseTmuxReplicaPaneState("7\t3\t40\t1\t0\t1\t1")).toEqual({
+    expect(parseTmuxReplicaPaneState("7\t3\t40\t1\t0\t1\t1\t1842")).toEqual({
       cursorX: 7,
       cursorY: 3,
       height: 40,
+      historySize: 1842,
       alternateOn: true,
       cursorVisible: false,
       applicationCursorKeys: true,
       applicationKeypad: true,
+    });
+    // A server that does not say how much history it has still places the cursor.
+    expect(parseTmuxReplicaPaneState("7\t3\t40\t1\t0\t1\t1")).toMatchObject({
+      cursorY: 3,
+      historySize: null,
     });
   });
 
@@ -286,6 +337,7 @@ describe("replica pane snapshots", () => {
     const replay = buildReplicaPaneReplay({
       lines: ["history", "\\033[31mred\\033[0m", "prompt $"],
       state: normalState,
+      requestedHistoryLines: 5_000,
       fallbackHeight: 24,
       maxBytes: 1024,
     });
@@ -300,7 +352,8 @@ describe("replica pane snapshots", () => {
     const lines = ["old ".repeat(20), "newer", "screen one", "screen two ".repeat(20)];
     const replay = buildReplicaPaneReplay({
       lines,
-      state: normalState,
+      state: { ...normalState, historySize: 2 },
+      requestedHistoryLines: 5_000,
       fallbackHeight: 24,
       maxBytes: 20,
     });
@@ -308,6 +361,36 @@ describe("replica pane snapshots", () => {
     expect(replay).not.toContain("old");
     expect(replay).not.toContain("newer");
     expect(replay).toContain(`screen one\r\n${lines[3]}`);
+  });
+
+  it("puts back the blank rows a server left off the end of the screen", () => {
+    // A four-row screen with the prompt on its second row and nothing below.
+    // Without the two rows, the screen is drawn two rows low and the cursor,
+    // on row two, sits above the prompt it belongs to.
+    const replay = buildReplicaPaneReplay({
+      lines: ["history", "output", "prompt $"],
+      state: { ...normalState, cursorX: 9, cursorY: 1, height: 4, historySize: 1 },
+      requestedHistoryLines: 5_000,
+      fallbackHeight: 24,
+      maxBytes: 1024,
+    });
+
+    expect(replay).toBe(
+      "\u001b[0m\u001b[?7l\u001b[H\u001b[2Jhistory\r\noutput\r\nprompt $\r\n\r\n\u001b[?7h\u001b[0m\u001b[2;10H"
+    );
+  });
+
+  it("still never cuts the screen when rows are missing from it", () => {
+    const replay = buildReplicaPaneReplay({
+      lines: ["old ".repeat(20), "output", "prompt $"],
+      state: { ...normalState, height: 4, historySize: 1 },
+      requestedHistoryLines: 5_000,
+      fallbackHeight: 24,
+      maxBytes: 4,
+    });
+
+    expect(replay).not.toContain("old");
+    expect(replay).toContain("output\r\nprompt $\r\n\r\n\u001b[?7h");
   });
 
   it("restores the alternate screen and the modes a full-screen program set", () => {
@@ -323,6 +406,7 @@ describe("replica pane snapshots", () => {
         applicationCursorKeys: true,
         applicationKeypad: true,
       },
+      requestedHistoryLines: 0,
       fallbackHeight: 24,
       maxBytes: 1024,
     });
@@ -335,6 +419,7 @@ describe("replica pane snapshots", () => {
     const replay = buildReplicaPaneReplay({
       lines: ["one", "two", "three"],
       state: null,
+      requestedHistoryLines: 5_000,
       fallbackHeight: 2,
       maxBytes: 1024,
     });

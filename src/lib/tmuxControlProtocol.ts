@@ -22,9 +22,11 @@ const TMUX_WINDOW_SNAPSHOT_FORMAT =
   '"#{window_id}\\t#{window_name}\\t#{window_active}\\t#{window_flags}\\t#{host}\\t#{socket_path}\\t#{session_id}\\t#{session_created}\\t#{version}\\t#{smux_version}"';
 const TMUX_PANE_SNAPSHOT_FORMAT =
   '"#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}"';
-const TMUX_PANE_CURSOR_FORMAT = '"#{cursor_x}\\t#{cursor_y}"';
+// The cursor, and with it the two numbers that say where a capture's
+// scrollback ends and its screen begins; see countMissingCaptureRows.
+const TMUX_PANE_CURSOR_FORMAT = '"#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"';
 const TMUX_REPLICA_PANE_STATE_FORMAT =
-  '"#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}"';
+  '"#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}\\t#{history_size}"';
 const TMUX_CAPTURE_HISTORY_FALLBACK_LINES = 50_000;
 
 export interface TmuxWindowSnapshot {
@@ -79,6 +81,12 @@ export function buildTmuxPaneCursorCommand(paneId: string): string {
   return `display-message -p -t ${paneId} ${TMUX_PANE_CURSOR_FORMAT}`;
 }
 
+/** How many lines of scrollback a capture asks for, given the history size it was told. */
+export function resolveTmuxCaptureHistoryLines(historySize?: number): number {
+  const requested = historySize ?? TMUX_CAPTURE_HISTORY_FALLBACK_LINES;
+  return Math.max(0, Math.min(TMUX_CAPTURE_HISTORY_FALLBACK_LINES, Math.floor(requested)));
+}
+
 export function buildTmuxPaneCaptureCommand(options: {
   paneId: string;
   alternateScreen?: boolean;
@@ -89,13 +97,52 @@ export function buildTmuxPaneCaptureCommand(options: {
   if (options.alternateScreen) {
     flags.push("-a", "-q");
   } else if (options.includeHistory !== false) {
-    const historySize = options.historySize ?? TMUX_CAPTURE_HISTORY_FALLBACK_LINES;
-    const boundedHistorySize = Math.max(0, Math.min(TMUX_CAPTURE_HISTORY_FALLBACK_LINES, Math.floor(historySize)));
-    if (boundedHistorySize > 0) {
-      flags.push("-S", `-${boundedHistorySize}`);
+    const historyLines = resolveTmuxCaptureHistoryLines(options.historySize);
+    if (historyLines > 0) {
+      flags.push("-S", `-${historyLines}`);
     }
   }
   return `capture-pane ${flags.join(" ")} -t ${options.paneId}`;
+}
+
+/**
+ * How many rows short of the pane's height the screen in a capture is.
+ *
+ * A capture that reaches into scrollback is that history followed by the
+ * screen, and a replay writes it top to bottom, so the screen lands where tmux
+ * has it only if every one of its rows is there. tmux sends them all. smux
+ * leaves blank ones off the end, and a pane whose program has shrunk its frame
+ * -- an agent's prompt box, once a long prompt is sent -- ends in exactly
+ * those. Replayed as it came, the screen sat that many rows low while the
+ * cursor went where tmux said it was, and everything the program then drew
+ * relative to the cursor landed on the wrong rows: a status line through the
+ * prompt, a rule left under the spinner.
+ *
+ * `historySize` and `paneHeight` have to describe the pane as the capture saw
+ * it. With either unknown the answer is 0 and the capture goes in as it came.
+ * A capture of the screen alone is drawn from the top and needs no rows back.
+ */
+export function countMissingCaptureRows(args: {
+  capturedLines: number;
+  requestedHistoryLines: number;
+  historySize: number | null | undefined;
+  paneHeight: number | null | undefined;
+}): number {
+  const { historySize, paneHeight } = args;
+  if (
+    args.requestedHistoryLines <= 0
+    || historySize === null
+    || historySize === undefined
+    || paneHeight === null
+    || paneHeight === undefined
+    || !Number.isFinite(historySize)
+    || !Number.isFinite(paneHeight)
+    || paneHeight <= 0
+  ) {
+    return 0;
+  }
+  const historyLines = Math.min(args.requestedHistoryLines, Math.max(0, historySize));
+  return Math.max(0, historyLines + paneHeight - args.capturedLines);
 }
 
 /**
@@ -109,6 +156,8 @@ export interface TmuxReplicaPaneState {
   cursorX: number;
   cursorY: number;
   height: number;
+  /** Null from a server that did not say. */
+  historySize: number | null;
   alternateOn: boolean;
   cursorVisible: boolean;
   applicationCursorKeys: boolean;
@@ -123,7 +172,7 @@ export function parseTmuxReplicaPaneState(line: string | undefined): TmuxReplica
   if (!line) {
     return null;
   }
-  const [cursorX, cursorY, height, alternateOn, cursorFlag, keypadCursorFlag, keypadFlag] =
+  const [cursorX, cursorY, height, alternateOn, cursorFlag, keypadCursorFlag, keypadFlag, historySize] =
     line.split("\t");
   const parsedCursorX = Number.parseInt(cursorX ?? "", 10);
   const parsedCursorY = Number.parseInt(cursorY ?? "", 10);
@@ -131,10 +180,12 @@ export function parseTmuxReplicaPaneState(line: string | undefined): TmuxReplica
   if (![parsedCursorX, parsedCursorY, parsedHeight].every(Number.isFinite) || parsedHeight <= 0) {
     return null;
   }
+  const parsedHistorySize = Number.parseInt(historySize ?? "", 10);
   return {
     cursorX: Math.max(0, parsedCursorX),
     cursorY: Math.max(0, parsedCursorY),
     height: parsedHeight,
+    historySize: Number.isFinite(parsedHistorySize) ? Math.max(0, parsedHistorySize) : null,
     alternateOn: alternateOn === "1",
     // An older tmux that does not know the flag expands it to nothing; a
     // visible cursor is the terminal's own default, so assume that.
@@ -148,19 +199,29 @@ export function parseTmuxReplicaPaneState(line: string | undefined): TmuxReplica
  * Draw a tmux pane from blank: its scrollback, then its screen, then the
  * cursor and modes.
  *
- * `lines` is a `capture-pane -p -e -C` reply whose last `height` lines are the
- * screen. When the whole thing will not fit in `maxBytes`, the oldest history
- * goes first; the screen is never cut, because it is the part the reader came
- * for.
+ * `lines` is a `capture-pane -p -e -C` reply that asked for
+ * `requestedHistoryLines` of scrollback: that history, then the screen, less
+ * any blank rows the server left off the end -- which go back on, so the
+ * screen sits where the cursor expects it (see countMissingCaptureRows). When
+ * the whole thing will not fit in `maxBytes`, the oldest history goes first;
+ * the screen is never cut, because it is the part the reader came for.
  */
 export function buildReplicaPaneReplay(options: {
   lines: readonly string[];
   state: TmuxReplicaPaneState | null;
+  requestedHistoryLines: number;
   fallbackHeight: number;
   maxBytes: number;
 }): string {
   const { lines, state } = options;
-  const height = Math.min(lines.length, state?.height ?? options.fallbackHeight);
+  const missingRows = countMissingCaptureRows({
+    capturedLines: lines.length,
+    requestedHistoryLines: options.requestedHistoryLines,
+    historySize: state?.historySize,
+    paneHeight: state?.height,
+  });
+  const fullHeight = state?.height ?? options.fallbackHeight;
+  const height = Math.min(lines.length, Math.max(0, fullHeight - missingRows));
   const screenStart = lines.length - height;
 
   let historyStart = 0;
@@ -173,7 +234,8 @@ export function buildReplicaPaneReplay(options: {
     historyStart += 1;
   }
 
-  const content = unescapeTmuxOutput(lines.slice(historyStart).join("\r\n"));
+  const content =
+    unescapeTmuxOutput(lines.slice(historyStart).join("\r\n")) + "\r\n".repeat(missingRows);
   const cursorRow = (state?.cursorY ?? Math.max(0, height - 1)) + 1;
   const cursorCol = (state?.cursorX ?? 0) + 1;
   const screen = state?.alternateOn ? "\u001b[?1049h" : "";

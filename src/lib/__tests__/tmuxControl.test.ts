@@ -1151,7 +1151,7 @@ describe("tmuxControl", () => {
     await Promise.resolve();
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
 
     completeTmuxCommand(transportTerminalId, 7);
@@ -1359,7 +1359,7 @@ describe("tmuxControl", () => {
     const inFlight = (writeTerminalMock.mock.calls as unknown as Array<[string, string]>)
       .filter(([id]) => id === transportTerminalId)
       .map(([, data]) => data);
-    expect(inFlight).toContain('display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n');
+    expect(inFlight).toContain('display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n');
     expect(inFlight).toContain("capture-pane -p -e -C -t %1\n");
   });
 
@@ -1392,7 +1392,7 @@ describe("tmuxControl", () => {
 
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCaptureWithCursor(transportTerminalId, 4, ["authoritative frame"]);
     await Promise.resolve();
@@ -1715,7 +1715,7 @@ describe("tmuxControl", () => {
         "@1\thappy\t1\t*",
         "%end 1 0",
         "%begin 2 0",
-        "@1\t%1\t0\t0\t80\t24\t1\t/home/bobren\t2\t3\t0\t3",
+        "@1\t%1\t0\t0\t80\t24\t1\t/home/bobren\t2\t3\t0\t1",
         "%end 2 0",
         "",
       ].join("\n")
@@ -1727,35 +1727,29 @@ describe("tmuxControl", () => {
     await vi.runOnlyPendingTimersAsync();
     expect(writeTerminalMock).toHaveBeenLastCalledWith(
       transportTerminalId,
-      "capture-pane -p -e -C -S -3 -t %1\n"
+      "capture-pane -p -e -C -S -1 -t %1\n"
     );
 
-    routeTmuxTransportOutput(
+    // The cursor, a line of history and 24 rows; then the capture.
+    completeTmuxCaptureWithCursor(
       transportTerminalId,
-      [
-        "%begin 3 0",
-        "history row",
-        "full screen row",
-        "%end 3 0",
-        "",
-      ].join("\n")
+      3,
+      ["history row", "full screen row"],
+      "2\t3\t1\t24"
     );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     const writeCalls = writeTerminalMock.mock.calls as unknown as Array<[string, string]>;
     expect(writeCalls.filter(([, data]) => data.startsWith("capture-pane"))).toEqual([
-      [transportTerminalId, "capture-pane -p -e -C -S -3 -t %1\n"],
+      [transportTerminalId, "capture-pane -p -e -C -S -1 -t %1\n"],
     ]);
 
+    // The reply is one row of a 24-row screen; the 23 blank ones under it,
+    // left off the way smux leaves them, go back on.
     const paneTerminalId = getPaneTerminalIdByPaneId("%1");
     expect(queueTerminalOutputMock).toHaveBeenCalledWith(
       paneTerminalId,
-      "\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3Jhistory row\r\nfull screen row\u001b[?7h\u001b[0m\u001b[4;3H",
+      `\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3Jhistory row\r\nfull screen row${"\r\n".repeat(23)}\u001b[?7h\u001b[0m\u001b[4;3H`,
       {
         recordActivity: false,
         allowParkedWrite: true,
@@ -1763,6 +1757,116 @@ describe("tmuxControl", () => {
         clearScrollbackBeforeWrite: true,
         replicaUpdate: "invalidate",
       }
+    );
+  });
+
+  it.each([
+    ["the way smux sends it, without the blank rows at the end", [] as string[]],
+    ["the way tmux sends it, blank rows and all", ["", "", "", ""]],
+  ])("draws a history capture with its screen where the cursor expects it, %s", async (_how, blankRows) => {
+    // A six-row pane with two rows of text, the cursor on the second and four
+    // blank rows under it -- what an agent leaves once its prompt box shrinks.
+    // Replayed four lines short, the screen sat four rows low with the cursor
+    // above its own prompt, and what was drawn next went over the wrong rows.
+    const transportTerminalId = `transport-history-blank-rows-${blankRows.length}`;
+    seedTransportTerminal(transportTerminalId);
+
+    routeTmuxTransportOutput(transportTerminalId, TMUX_CONTROL_START);
+    await vi.runOnlyPendingTimersAsync();
+    await vi.runOnlyPendingTimersAsync();
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      [
+        "%begin 1 0",
+        "@1\thappy\t1\t*",
+        "%end 1 0",
+        "%begin 2 0",
+        "@1\t%1\t0\t0\t80\t6\t1\t/home/bobren\t2\t1\t0\t2",
+        "%end 2 0",
+        "",
+      ].join("\n")
+    );
+    await flushMicrotasks();
+    await vi.runOnlyPendingTimersAsync();
+    expect(writeTerminalMock).toHaveBeenLastCalledWith(
+      transportTerminalId,
+      "capture-pane -p -e -C -S -2 -t %1\n"
+    );
+
+    completeTmuxCaptureWithCursor(
+      transportTerminalId,
+      3,
+      ["history one", "history two", "output", "> ", ...blankRows],
+      "2\t1\t2\t6"
+    );
+    await flushMicrotasks();
+
+    expect(queueTerminalOutputMock).toHaveBeenCalledWith(
+      getPaneTerminalIdByPaneId("%1"),
+      "\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3Jhistory one\r\nhistory two\r\noutput\r\n> \r\n\r\n\r\n\r\n\u001b[?7h\u001b[0m\u001b[2;3H",
+      expect.anything()
+    );
+  });
+
+  it("puts back a history capture's blank rows by what tmux says it has, not what was asked for", async () => {
+    // The capture asks for more scrollback than there turns out to be -- here
+    // 50000 lines of a pane holding 3 -- so only the count that came back with
+    // the cursor says where the history ends and the screen begins.
+    const transportTerminalId = "transport-history-blank-rows-after-output";
+    seedTransportTerminal(transportTerminalId);
+
+    await hydrateSingleWindow(transportTerminalId);
+    const paneTerminalId = getPaneTerminalIdByPaneId("%1");
+    useTerminalStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        other: makeTerminalSession("other"),
+      },
+      activeTerminalId: "other",
+    }));
+    writeTerminalMock.mockClear();
+    queueTerminalOutputMock.mockClear();
+
+    routeTmuxTransportOutput(transportTerminalId, "%output %1 hidden output\n");
+    useTerminalStore.getState().setActiveTerminal(paneTerminalId);
+    handleTmuxTerminalFocus(paneTerminalId);
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      [
+        "%begin 4 0",
+        "%end 4 0",
+        "%begin 5 0",
+        "2\t1\t3\t24",
+        "%end 5 0",
+        "%begin 6 0",
+        "output",
+        "> ",
+        "%end 6 0",
+        "",
+      ].join("\n")
+    );
+    await flushMicrotasks();
+    completeTmuxCommand(transportTerminalId, 7);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(writeTerminalMock).toHaveBeenCalledWith(
+      transportTerminalId,
+      "capture-pane -p -e -C -S -50000 -t %1\n"
+    );
+
+    // With the capture: the cursor on the second row, 3 lines of history, 24 rows.
+    completeTmuxCaptureWithCursor(
+      transportTerminalId,
+      8,
+      ["one", "two", "three", "output", "> "],
+      "2\t1\t3\t24"
+    );
+    await flushMicrotasks();
+
+    expect(queueTerminalOutputMock).toHaveBeenCalledWith(
+      paneTerminalId,
+      `\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3Jone\r\ntwo\r\nthree\r\noutput\r\n> ${"\r\n".repeat(22)}\u001b[?7h\u001b[0m\u001b[2;3H`,
+      expect.anything()
     );
   });
 
@@ -1829,24 +1933,19 @@ describe("tmuxControl", () => {
       transportTerminalId,
       "capture-pane -p -e -C -S -88 -t %1\n"
     );
-    routeTmuxTransportOutput(
+    const history = Array.from({ length: 88 }, (_, row) => `history row ${row}`);
+    // One row of the screen: the 23 blank ones under it are left off.
+    completeTmuxCaptureWithCursor(
       transportTerminalId,
-      [
-        "%begin 9 0",
-        "history row",
-        "current row",
-        "%end 9 0",
-        "",
-      ].join("\n")
+      9,
+      [...history, "current row"],
+      "4\t7\t88\t24"
     );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     expect(queueTerminalOutputMock).toHaveBeenCalledWith(
       paneTerminalId,
-      "\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3Jhistory row\r\ncurrent row\u001b[?7h\u001b[0m\u001b[8;5H",
+      `\u001b[0m\u001b[?7l\u001b[H\u001b[2J\u001b[3J${history.join("\r\n")}\r\ncurrent row${"\r\n".repeat(23)}\u001b[?7h\u001b[0m\u001b[8;5H`,
       {
         recordActivity: false,
         allowParkedWrite: true,
@@ -1905,10 +2004,8 @@ describe("tmuxControl", () => {
       },
       activeTerminalId: "other",
     }));
-    completeTmuxCommandWithLines(transportTerminalId, 9, ["history row", "current row"]);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    completeTmuxCaptureWithCursor(transportTerminalId, 9, ["history row", "current row"]);
+    await flushMicrotasks();
 
     expect(queueTerminalOutputMock).not.toHaveBeenCalledWith(
       paneTerminalId,
@@ -1965,7 +2062,7 @@ describe("tmuxControl", () => {
     await Promise.resolve();
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCommandWithLines(transportTerminalId, 7, ["4\t7"]);
     await Promise.resolve();
@@ -2057,7 +2154,7 @@ describe("tmuxControl", () => {
 
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCaptureWithCursor(transportTerminalId, 4, ["background viewport"]);
     await flushMicrotasks();
@@ -2416,11 +2513,12 @@ describe("tmuxControl", () => {
     await Promise.resolve();
     await vi.runOnlyPendingTimersAsync();
     // History, then the screen: the tail is what a viewport capture returns.
-    completeTmuxCommandWithLines(transportTerminalId, 3, [
-      "scrollback one",
-      "scrollback two",
-      "\u001b[0;38;5;246m \u001b[0mBash(sleep 240)",
-    ]);
+    completeTmuxCaptureWithCursor(
+      transportTerminalId,
+      3,
+      ["scrollback one", "scrollback two", "\u001b[0;38;5;246m \u001b[0mBash(sleep 240)"],
+      "4\t7\t2\t24"
+    );
     await flushMicrotasks();
 
     const paneTerminalId = getPaneTerminalIdByPaneId("%1");
@@ -2436,7 +2534,7 @@ describe("tmuxControl", () => {
     routeTmuxTransportOutput(transportTerminalId, "%output %1 spinner tick\n");
     useTerminalStore.getState().patchSession(paneTerminalId, { lastOutputAt: Date.now() });
     await vi.advanceTimersByTimeAsync(350);
-    completeTmuxCaptureWithCursor(transportTerminalId, 4, [
+    completeTmuxCaptureWithCursor(transportTerminalId, 5, [
       "\u001b[0;38;5;114m\u25cf\u001b[0mBash(sleep 240)",
     ]);
     await flushMicrotasks();
@@ -2524,7 +2622,7 @@ describe("tmuxControl", () => {
     await Promise.resolve();
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
 
     completeTmuxCommand(transportTerminalId, 7);
@@ -2540,18 +2638,8 @@ describe("tmuxControl", () => {
       transportTerminalId,
       "capture-pane -p -e -C -S -50000 -t %1\n"
     );
-    routeTmuxTransportOutput(
-      transportTerminalId,
-      [
-        "%begin 8 0",
-        "fresh captured screen",
-        "%end 8 0",
-        "",
-      ].join("\n")
-    );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    completeTmuxCaptureWithCursor(transportTerminalId, 8, ["fresh captured screen"], "12\t15");
+    await flushMicrotasks();
 
     expect(queueTerminalOutputMock).toHaveBeenCalledWith(
       paneTerminalId,
@@ -2622,15 +2710,14 @@ describe("tmuxControl", () => {
       "capture-pane -p -e -C -S -50000 -t %1\n"
     );
 
+    completeTmuxCommandWithLines(transportTerminalId, 8, ["4\t7"]);
     completeTmuxCommandWithRacedOutput(
       transportTerminalId,
-      8,
+      9,
       ["stale full history"],
       "%output %1 live after focus"
     );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
 
     expect(queueTerminalOutputMock).toHaveBeenCalledWith(
       paneTerminalId,
@@ -2689,7 +2776,7 @@ describe("tmuxControl", () => {
 
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCaptureWithCursor(transportTerminalId, 5, ["fresh initial history"]);
     await flushMicrotasks();
@@ -2767,7 +2854,7 @@ describe("tmuxControl", () => {
     await flushMicrotasks();
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
 
     completeTmuxCommandWithRacedOutput(
@@ -2884,7 +2971,7 @@ describe("tmuxControl", () => {
 
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCaptureWithCursor(transportTerminalId, 12, ["fresh full history"]);
     await flushMicrotasks();
@@ -2945,7 +3032,7 @@ describe("tmuxControl", () => {
     await Promise.resolve();
     expect(writeTerminalMock).toHaveBeenCalledWith(
       transportTerminalId,
-      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}"\n'
+      'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"\n'
     );
     completeTmuxCommand(transportTerminalId, 7);
     await flushMicrotasks();
@@ -2954,18 +3041,8 @@ describe("tmuxControl", () => {
       transportTerminalId,
       "capture-pane -p -e -C -S -50000 -t %1\n"
     );
-    routeTmuxTransportOutput(
-      transportTerminalId,
-      [
-        "%begin 8 0",
-        "current screen",
-        "%end 8 0",
-        "",
-      ].join("\n")
-    );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    completeTmuxCaptureWithCursor(transportTerminalId, 8, ["current screen"]);
+    await flushMicrotasks();
 
     useTerminalStore.setState({ activeTerminalId: "other" });
     writeTerminalMock.mockClear();
@@ -3033,20 +3110,8 @@ describe("tmuxControl", () => {
       transportTerminalId,
       "capture-pane -p -e -C -S -12 -t %1\n"
     );
-    routeTmuxTransportOutput(
-      transportTerminalId,
-      [
-        "%begin 9 0",
-        "history row",
-        "current row",
-        "%end 9 0",
-        "",
-      ].join("\n")
-    );
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    completeTmuxCaptureWithCursor(transportTerminalId, 9, ["history row", "current row"]);
+    await flushMicrotasks();
 
     useTerminalStore.setState((state) => ({
       sessions: {
@@ -3071,20 +3136,20 @@ describe("tmuxControl", () => {
     routeTmuxTransportOutput(
       transportTerminalId,
       [
-        "%begin 10 0",
-        "%end 10 0",
         "%begin 11 0",
-        "current viewport",
         "%end 11 0",
         "%begin 12 0",
+        "current viewport",
         "%end 12 0",
+        "%begin 13 0",
+        "%end 13 0",
         "",
       ].join("\n")
     );
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-    completeTmuxCommandWithLines(transportTerminalId, 13, ["4\t7"]);
+    completeTmuxCommandWithLines(transportTerminalId, 14, ["4\t7"]);
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
@@ -5281,7 +5346,7 @@ describe("tmuxControl", () => {
       await requestSnapshotFromPhone(paneTerminalId);
 
       expect(getWrittenTmuxCommands()).toEqual([
-        'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}"\n',
+        'display-message -p -t %1 "#{cursor_x}\\t#{cursor_y}\\t#{pane_height}\\t#{alternate_on}\\t#{cursor_flag}\\t#{keypad_cursor_flag}\\t#{keypad_flag}\\t#{history_size}"\n',
         "capture-pane -p -e -C -S -5000 -t %1\n",
       ]);
 
@@ -5292,7 +5357,7 @@ describe("tmuxControl", () => {
         [
           "%output %1 inside the capture",
           "%begin 10 0",
-          "2\t23\t24\t0\t1\t0\t0",
+          "2\t23\t24\t0\t1\t0\t0\t1",
           "%end 10 0",
           "%begin 11 0",
           "scrolled away",
