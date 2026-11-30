@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "dispatcher"
-version = "0.3.219"
+version = "0.3.220"
 dependencies = [
  "anyhow",
  "axum",
