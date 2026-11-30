@@ -74,6 +74,20 @@ export function findTerminalIds(root: LayoutNode): string[] {
   return [...findTerminalIds(root.first), ...findTerminalIds(root.second)];
 }
 
+/**
+ * The most panes a straight line across the layout passes through -- left to
+ * right for `horizontal`, top to bottom for `vertical`.
+ *
+ * Each pane keeps its own margin around its text, so this is how many times
+ * that margin comes out of the layout's width or height.
+ */
+export function countPanesAlong(root: LayoutNode, axis: "horizontal" | "vertical"): number {
+  if (root.type === "terminal") return 1;
+  const first = countPanesAlong(root.first, axis);
+  const second = countPanesAlong(root.second, axis);
+  return root.direction === axis ? first + second : Math.max(first, second);
+}
+
 /** Find the nearest sibling terminal when a pane is about to be closed. */
 export function findSiblingTerminalId(
   root: LayoutNode,

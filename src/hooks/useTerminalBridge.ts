@@ -2927,8 +2927,38 @@ export function refreshAllTerminalFrontends(reason: string) {
   });
 }
 
+/**
+ * Width of xterm's scrollbar, which sits over the right edge of the terminal.
+ *
+ * The fit addon leaves this much clear when it sizes a local shell. A tmux
+ * pane is sized here instead and has to leave it too: without it the last
+ * columns run to the pane's edge, under the scrollbar whenever that shows.
+ * xterm does not export the figure (`DEFAULT_SCROLL_BAR_WIDTH`).
+ */
+const TERMINAL_SCROLLBAR_WIDTH_PX = 14;
+
+function getMountPadding(style: CSSStyleDeclaration): { x: number; y: number } {
+  const px = (value: string) => {
+    const parsed = Number.parseFloat(value || "0");
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  return {
+    x: px(style.paddingLeft) + px(style.paddingRight),
+    y: px(style.paddingTop) + px(style.paddingBottom),
+  };
+}
+
+/**
+ * The inside of a mount: the box the xterm element fills, padding excluded.
+ *
+ * A computed `width` is the content box only when the element is sized that
+ * way. Nearly everything in the app is `border-box`, where it is the whole
+ * box, and reading it as the inside counted the mount's padding as room for
+ * the grid -- the last column or row then hung over the edge by that much.
+ */
 function getTerminalMountContentSize(mountPoint: HTMLElement): { width: number; height: number } {
   const style = window.getComputedStyle(mountPoint);
+  const padding = getMountPadding(style);
   const parsedWidth = Number.parseFloat(style.width);
   const parsedHeight = Number.parseFloat(style.height);
   if (
@@ -2937,20 +2967,31 @@ function getTerminalMountContentSize(mountPoint: HTMLElement): { width: number; 
     && Number.isFinite(parsedHeight)
     && parsedHeight > 0
   ) {
-    return { width: parsedWidth, height: parsedHeight };
+    const paddingIncluded = style.boxSizing === "border-box";
+    return {
+      width: Math.max(0, parsedWidth - (paddingIncluded ? padding.x : 0)),
+      height: Math.max(0, parsedHeight - (paddingIncluded ? padding.y : 0)),
+    };
   }
 
   const rect = mountPoint.getBoundingClientRect();
-  const paddingX =
-    Number.parseFloat(style.paddingLeft || "0")
-    + Number.parseFloat(style.paddingRight || "0");
-  const paddingY =
-    Number.parseFloat(style.paddingTop || "0")
-    + Number.parseFloat(style.paddingBottom || "0");
   return {
-    width: Math.max(0, rect.width - paddingX),
-    height: Math.max(0, rect.height - paddingY),
+    width: Math.max(0, rect.width - padding.x),
+    height: Math.max(0, rect.height - padding.y),
   };
+}
+
+/**
+ * What a pane keeps clear around its grid, summed per axis: the mount's
+ * padding and, on the right, the scrollbar.
+ *
+ * For whoever sizes a tmux window from the canvas its panes sit in, which is
+ * measured before any of this has come off. Taken from the mount rather than
+ * the terminal, so it reads the same whether or not the terminal is parked.
+ */
+export function getTerminalMountInsets(mountPoint: HTMLElement): { x: number; y: number } {
+  const padding = getMountPadding(window.getComputedStyle(mountPoint));
+  return { x: padding.x + TERMINAL_SCROLLBAR_WIDTH_PX, y: padding.y };
 }
 
 /**
@@ -3439,7 +3480,10 @@ export function getTerminalViewportSize(terminalId: string): { width: number; he
     return null;
   }
 
-  const { width, height } = getTerminalMountContentSize(mountPoint);
+  const content = getTerminalMountContentSize(mountPoint);
+  // Room for the grid, so the scrollbar's strip is not part of it.
+  const width = content.width - TERMINAL_SCROLLBAR_WIDTH_PX;
+  const height = content.height;
   if (width <= 0 || height <= 0) {
     return null;
   }

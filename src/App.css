@@ -1015,10 +1015,19 @@ body.sidebar-resizing .terminal-pane {
   background: rgba(255, 255, 255, 0.03);
 }
 
+/* A margin between the text and the pane's edges. None on the right: the
+   scrollbar sits there, and the grid is sized to stop short of it
+   (TERMINAL_SCROLLBAR_WIDTH_PX), which leaves at least as much as the left.
+
+   content-box so that the box the terminal is fitted to is the inside of the
+   padding. The fit addon reads this element's computed width and height and
+   takes them as the room it has. */
 .terminal-container {
   flex: 1;
   overflow: hidden;
-  padding: 4px 0 0 4px;
+  box-sizing: content-box;
+  padding: 6px 0 6px 10px;
+  background: var(--terminal-bg, var(--bg-primary));
 }
 
 .terminal-paste-progress {
@@ -2360,10 +2369,13 @@ body.sidebar-resizing .terminal-pane {
   }
 
   /* Keep the terminal and its scrollbar together at the top rather than
-     stretching the box over the leftover space. */
+     stretching the box over the leftover space. A narrow screen has no room
+     to give to a margin, and max-height has to bound the whole box. */
   .app-compact .terminal-container {
     flex: 0 1 auto;
     max-height: 100%;
+    box-sizing: border-box;
+    padding: 4px 0 0 4px;
   }
 
   /* Sidebar rows are tap targets on a phone. */

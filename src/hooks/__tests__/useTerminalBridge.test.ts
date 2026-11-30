@@ -181,6 +181,8 @@ import {
   pasteTextIntoTerminalById,
   disposeTerminalInstance,
   ensureTerminalScreenshotTarget,
+  getTerminalMountInsets,
+  getTerminalViewportSize,
   handleTerminalInputData,
   hasTerminalFrontend,
   queueTerminalOutput,
@@ -229,7 +231,71 @@ describe("useTerminalBridge synthetic input", () => {
     globalThis.__dispatcherTmuxTransportOutputRouter = undefined;
     disposeTerminalInstance("tab-root");
     disposeTerminalInstance("pane");
+    disposeTerminalInstance("term-viewport-test");
     clearStatusResizeSuppressionsForTests();
+  });
+
+  // A terminal attached to a mount styled the way a pane's is.
+  function mountTerminal(terminalId: string, style: string): HTMLDivElement {
+    ensureTerminalScreenshotTarget(terminalId);
+    const parkingRoot = document.getElementById("dispatcher-terminal-parking-root");
+    const element = parkingRoot?.firstElementChild as HTMLDivElement | null;
+    expect(element).not.toBeNull();
+
+    const mount = document.createElement("div");
+    mount.style.cssText = style;
+    document.body.appendChild(mount);
+    mount.appendChild(element!);
+    return mount;
+  }
+
+  it("has no viewport for a parked terminal", () => {
+    ensureTerminalScreenshotTarget("term-viewport-test");
+
+    expect(getTerminalViewportSize("term-viewport-test")).toBeNull();
+  });
+
+  it("measures the grid's room inside the mount's padding and short of the scrollbar", () => {
+    // The pane as styled on a desktop: sized by its content box.
+    mountTerminal(
+      "term-viewport-test",
+      "box-sizing: content-box; width: 630px; height: 388px; padding: 6px 0 6px 10px;"
+    );
+
+    expect(getTerminalViewportSize("term-viewport-test")).toEqual({ width: 616, height: 388 });
+  });
+
+  it("takes the padding off a mount whose width includes it", () => {
+    // The same pane sized by its border box, as on a narrow screen: the
+    // computed width is the whole box, and the grid still cannot use the
+    // padded part of it.
+    mountTerminal(
+      "term-viewport-test",
+      "box-sizing: border-box; width: 640px; height: 400px; padding: 6px 0 6px 10px;"
+    );
+
+    expect(getTerminalViewportSize("term-viewport-test")).toEqual({ width: 616, height: 388 });
+  });
+
+  it("reports what a mount keeps clear, parked terminal or not", () => {
+    const mount = document.createElement("div");
+    mount.style.cssText = "box-sizing: content-box; padding: 6px 0 6px 10px;";
+    document.body.appendChild(mount);
+
+    // 10px of padding and the scrollbar's 14px across; 6px above and below.
+    expect(getTerminalMountInsets(mount)).toEqual({ x: 24, y: 12 });
+
+    // What comes off the canvas is what the mount's own measurement loses, so
+    // a window sized from either comes out the same.
+    mountTerminal(
+      "term-viewport-test",
+      "box-sizing: content-box; width: 630px; height: 388px; padding: 6px 0 6px 10px;"
+    );
+    const insets = getTerminalMountInsets(mount);
+    expect(getTerminalViewportSize("term-viewport-test")).toEqual({
+      width: 640 - insets.x,
+      height: 400 - insets.y,
+    });
   });
 
   it("scrolls synthetic terminal input to the bottom before writing to the PTY", () => {

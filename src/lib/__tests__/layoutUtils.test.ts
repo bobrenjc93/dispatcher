@@ -3,6 +3,7 @@ import {
   splitAtTerminal,
   removeFromLayout,
   findTerminalIds,
+  countPanesAlong,
   findSiblingTerminalId,
   findLayoutKeyForTerminal,
   updateRatio,
@@ -95,6 +96,41 @@ describe("findTerminalIds", () => {
       split(leaf("t3"), leaf("t4"))
     );
     expect(findTerminalIds(root)).toEqual(["t1", "t2", "t3", "t4"]);
+  });
+});
+
+describe("countPanesAlong", () => {
+  it("a single pane is one either way", () => {
+    expect(countPanesAlong(leaf("t1"), "horizontal")).toBe(1);
+    expect(countPanesAlong(leaf("t1"), "vertical")).toBe(1);
+  });
+
+  it("panes side by side count across, not down", () => {
+    const root = split(leaf("t1"), leaf("t2"), { direction: "horizontal" });
+    expect(countPanesAlong(root, "horizontal")).toBe(2);
+    expect(countPanesAlong(root, "vertical")).toBe(1);
+  });
+
+  it("stacked panes count down, not across", () => {
+    const root = split(leaf("t1"), leaf("t2"), { direction: "vertical" });
+    expect(countPanesAlong(root, "horizontal")).toBe(1);
+    expect(countPanesAlong(root, "vertical")).toBe(2);
+  });
+
+  it("takes the busiest line through a mixed layout", () => {
+    // t1 | (t2 over (t3 | t4)): three across along the bottom, two down the
+    // right-hand side.
+    const root = split(
+      leaf("t1"),
+      split(
+        leaf("t2"),
+        split(leaf("t3"), leaf("t4"), { direction: "horizontal" }),
+        { direction: "vertical" }
+      ),
+      { direction: "horizontal" }
+    );
+    expect(countPanesAlong(root, "horizontal")).toBe(3);
+    expect(countPanesAlong(root, "vertical")).toBe(2);
   });
 });
 

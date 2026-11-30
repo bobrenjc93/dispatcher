@@ -12,9 +12,10 @@ import {
   resizeTmuxPaneByTerminal,
   syncTmuxWindowSize,
 } from "../../lib/tmuxControl";
-import { getTerminalCellSize } from "../../hooks/useTerminalBridge";
+import { getTerminalCellSize, getTerminalMountInsets } from "../../hooks/useTerminalBridge";
 import { getScopedStorageKey } from "../../lib/storageNamespace";
-import { findTerminalIds } from "../../lib/layoutUtils";
+import { countPanesAlong, findTerminalIds } from "../../lib/layoutUtils";
+import type { LayoutNode } from "../../types/layout";
 import { isReplicaClient, showMirroredTerminals } from "../../lib/replication";
 import { useMirrorHydrationStore } from "../../stores/useMirrorHydrationStore";
 
@@ -35,6 +36,34 @@ function getInitialDetailPanelWidth(): number {
     : DEFAULT_DETAIL_PANEL_WIDTH;
 }
 
+/**
+ * The part of the canvas the panes' grids can use.
+ *
+ * tmux is told the window's size in cells, and that many cells have to fit
+ * inside the panes -- each of which keeps a margin round its text and a strip
+ * for the scrollbar. Sized from the bare canvas, the window came out a column
+ * or two wider than its pane and the text ran off the edge.
+ */
+function measureTerminalGridArea(
+  canvas: Element,
+  layout: LayoutNode | undefined,
+  width: number,
+  height: number
+): { width: number; height: number } {
+  const mount = canvas.querySelector<HTMLElement>(".terminal-container");
+  if (!mount) {
+    return { width, height };
+  }
+
+  const insets = getTerminalMountInsets(mount);
+  const across = layout ? countPanesAlong(layout, "horizontal") : 1;
+  const down = layout ? countPanesAlong(layout, "vertical") : 1;
+  return {
+    width: Math.max(0, width - insets.x * across),
+    height: Math.max(0, height - insets.y * down),
+  };
+}
+
 interface ProjectViewProps {
   layoutId: string;
   onSplitPane: (targetTerminalId: string, direction: "horizontal" | "vertical") => void;
@@ -48,7 +77,13 @@ export function ProjectView({ layoutId, onSplitPane, onClosePane }: ProjectViewP
   const detailCollapsed = useUiStore((s) => s.isDetailPanelCollapsed);
   const setDetailPanelCollapsed = useUiStore((s) => s.setDetailPanelCollapsed);
   const terminalCanvasRef = useResizeObserver((entry) => {
-    syncTmuxWindowSize(layoutId, entry.contentRect.width, entry.contentRect.height);
+    const area = measureTerminalGridArea(
+      entry.target,
+      layout,
+      entry.contentRect.width,
+      entry.contentRect.height
+    );
+    syncTmuxWindowSize(layoutId, area.width, area.height);
   });
 
   const handleDividerMouseDown = useCallback((e: React.MouseEvent) => {
@@ -142,7 +177,13 @@ export function ProjectView({ layoutId, onSplitPane, onClosePane }: ProjectViewP
     }
 
     const frameId = requestAnimationFrame(() => {
-      syncTmuxWindowSize(layoutId, element.clientWidth, element.clientHeight);
+      const area = measureTerminalGridArea(
+        element,
+        useLayoutStore.getState().layouts[layoutId],
+        element.clientWidth,
+        element.clientHeight
+      );
+      syncTmuxWindowSize(layoutId, area.width, area.height);
     });
 
     return () => cancelAnimationFrame(frameId);
