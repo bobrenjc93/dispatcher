@@ -1,8 +1,17 @@
 export interface TerminalScreenshotStatusInput {
   /** At least one terminal in the tab has ever produced user input or output. */
   hasDetectedActivity: boolean;
-  /** The user can currently see this tab; active tabs count as acknowledged. */
-  isActiveTab: boolean;
+  /**
+   * The user can see this tab right now: it is the open one *and* Dispatcher
+   * is the app in front of them. A watched tab counts as acknowledged.
+   *
+   * Not the same as being the open tab. This used to be passed exactly that,
+   * so the tab left open while its user worked in another app was treated as
+   * read for as long as they were gone: it finished, went straight to brown,
+   * and never asked for anyone -- no border, no bounce, no chime -- which is
+   * the one tab most likely to be the one they were waiting on.
+   */
+  isWatched: boolean;
   /** The latest visual/timestamp sample showed real progress for this tab. */
   changed: boolean;
   /** Tmux focus/resize redraws may visually change without meaning agent progress. */
@@ -69,6 +78,17 @@ export interface TerminalScreenshotStatusState {
   nextLongInactive: boolean;
 }
 
+/**
+ * Whether a tab is in front of its user: the open tab, in an app that is
+ * itself in front.
+ *
+ * Either half alone is not watching. A background tab is not on screen, and
+ * the open tab of an app sitting behind another one is not being read.
+ */
+export function isTabWatched(args: { isActiveTab: boolean; appFocused: boolean }): boolean {
+  return args.isActiveTab && args.appFocused;
+}
+
 export function resolveTerminalScreenshotStatus(
   input: TerminalScreenshotStatusInput
 ): TerminalScreenshotStatusState {
@@ -80,8 +100,9 @@ export function resolveTerminalScreenshotStatus(
    *   progress. In product terms this means "the agent appears to be working."
    *
    * Green with attention border (needs attention):
-   *   The tab was green, then became stale in the background, and the user has
-   *   not acknowledged the current output generation yet.
+   *   The tab was green, then became stale while nobody was watching it -- in
+   *   the background, or open behind another app -- and the user has not
+   *   acknowledged the current output generation yet.
    *
    * Brown (possibly done):
    *   The stale output has been acknowledged. The common path is "background tab
@@ -115,7 +136,7 @@ export function resolveTerminalScreenshotStatus(
     (input.watchingSince ?? 0) > 0 && input.effectiveChangedAt < (input.watchingSince ?? 0);
   const hasAcknowledgedCurrentOutput =
     input.hasDetectedActivity &&
-    (input.isActiveTab
+    (input.isWatched
       || input.acknowledgedTime >= input.effectiveChangedAt
       || changePredatesWatching);
   const acknowledgedCurrentOutputAt =
@@ -128,7 +149,7 @@ export function resolveTerminalScreenshotStatus(
       : null;
   const isNeedsAttention =
     hasReachedStaleThreshold &&
-    !input.isActiveTab &&
+    !input.isWatched &&
     !hasAcknowledgedCurrentOutput &&
     // Nothing has happened that the user did not do themselves.
     (input.hasOutputSinceUserInput ?? true);

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { resolveTerminalScreenshotStatus, type TerminalScreenshotStatusInput } from "../terminalScreenshotStatus";
+import {
+  isTabWatched,
+  resolveTerminalScreenshotStatus,
+  type TerminalScreenshotStatusInput,
+} from "../terminalScreenshotStatus";
 
 const INACTIVITY_MS = 10_000;
 const LONG_INACTIVITY_MS = 60 * 60 * 1000;
@@ -7,7 +11,7 @@ const LONG_INACTIVITY_MS = 60 * 60 * 1000;
 function status(patch: Partial<TerminalScreenshotStatusInput> = {}) {
   return resolveTerminalScreenshotStatus({
     hasDetectedActivity: true,
-    isActiveTab: false,
+    isWatched: false,
     changed: false,
     now: 20_000,
     effectiveChangedAt: 1_000,
@@ -21,7 +25,67 @@ function status(patch: Partial<TerminalScreenshotStatusInput> = {}) {
   });
 }
 
+describe("isTabWatched", () => {
+  it("takes the open tab and the app in front, both", () => {
+    expect(isTabWatched({ isActiveTab: true, appFocused: true })).toBe(true);
+    // A background tab is not on screen, whatever the app is doing.
+    expect(isTabWatched({ isActiveTab: false, appFocused: true })).toBe(false);
+    expect(isTabWatched({ isActiveTab: false, appFocused: false })).toBe(false);
+  });
+
+  it("does not count the tab left open behind another app", () => {
+    expect(isTabWatched({ isActiveTab: true, appFocused: false })).toBe(false);
+  });
+});
+
 describe("terminalScreenshotStatus", () => {
+  it("asks for its user when the open tab finishes behind another app", () => {
+    // The tab is the one left open, and its user is in another app. They were
+    // last in front of it at t=5; it printed until t=100 and stopped. Being
+    // the open tab is not being read, so this is output nobody has seen --
+    // it used to count as seen, and the tab went brown without a word.
+    const whileAway = status({
+      isWatched: isTabWatched({ isActiveTab: true, appFocused: false }),
+      acknowledgedTime: 5_000,
+      effectiveChangedAt: 100_000,
+      now: 120_000,
+    });
+    expect(whileAway).toMatchObject({
+      hasAcknowledgedCurrentOutput: false,
+      nextNeedsAttention: true,
+      nextPossiblyDone: false,
+    });
+
+    // They come back to it. It has been looked at now, and nothing new has
+    // happened, so it stops asking and settles to possibly-done.
+    expect(status({
+      isWatched: isTabWatched({ isActiveTab: true, appFocused: true }),
+      acknowledgedTime: 130_000,
+      effectiveChangedAt: 100_000,
+      now: 130_000,
+      wasNeedsAttention: true,
+    })).toMatchObject({
+      hasAcknowledgedCurrentOutput: true,
+      nextNeedsAttention: false,
+      nextPossiblyDone: true,
+    });
+  });
+
+  it("stays quiet about the open tab when it finished before they left", () => {
+    // Finished at t=100 in front of its user, who left at t=103 -- the moment
+    // of leaving is stamped as the last look. Nothing after that to see.
+    expect(status({
+      isWatched: isTabWatched({ isActiveTab: true, appFocused: false }),
+      acknowledgedTime: 103_000,
+      effectiveChangedAt: 100_000,
+      now: 120_000,
+    })).toMatchObject({
+      hasAcknowledgedCurrentOutput: true,
+      nextNeedsAttention: false,
+      nextPossiblyDone: true,
+    });
+  });
+
   it("does not demand attention for output the reader watched arrive", () => {
     // A tab finishes at t=0 while it is the open tab and the reader is
     // watching. They switch to another app at t=5, and the inactivity window
@@ -31,7 +95,7 @@ describe("terminalScreenshotStatus", () => {
     expect(status({
       effectiveChangedAt: 0,
       acknowledgedTime: 5_000,
-      isActiveTab: false,
+      isWatched: false,
       now: 20_000,
     })).toMatchObject({
       hasAcknowledgedCurrentOutput: true,
@@ -44,7 +108,7 @@ describe("terminalScreenshotStatus", () => {
     expect(status({
       acknowledgedTime: 5_000,
       effectiveChangedAt: 6_000,
-      isActiveTab: false,
+      isWatched: false,
       now: 20_000,
     })).toMatchObject({
       hasAcknowledgedCurrentOutput: false,
@@ -73,7 +137,7 @@ describe("terminalScreenshotStatus", () => {
 
   it("turns a viewed attention tab brown without restarting the inactivity timer", () => {
     expect(status({
-      isActiveTab: true,
+      isWatched: true,
       wasNeedsAttention: true,
       acknowledgedTime: 20_000,
       effectiveChangedAt: 1_000,
@@ -133,7 +197,7 @@ describe("terminalScreenshotStatus", () => {
 
   it("keeps a possibly-done tab brown across focus-only samples", () => {
     expect(status({
-      isActiveTab: true,
+      isWatched: true,
       wasPossiblyDone: true,
       acknowledgedTime: 1_000,
       effectiveChangedAt: 1_000,

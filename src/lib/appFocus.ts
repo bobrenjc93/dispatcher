@@ -23,6 +23,20 @@ import { isReplicaClient } from "./replication";
 
 let windowFocused: boolean | null = null;
 let started = false;
+const focusListeners = new Set<(focused: boolean) => void>();
+
+/**
+ * Be told the moment the app comes to the front or leaves it.
+ *
+ * For what cannot wait for the next poll: the instant someone looks away is
+ * the last instant they can be said to have seen what was on screen.
+ */
+export function onAppFocusChange(listener: (focused: boolean) => void): () => void {
+  focusListeners.add(listener);
+  return () => {
+    focusListeners.delete(listener);
+  };
+}
 
 /**
  * Begin tracking. Safe to call more than once; only the desktop has a window
@@ -48,13 +62,19 @@ export function startAppFocusTracking(): void {
 
   void win
     .onFocusChanged(({ payload }) => {
-      if (windowFocused !== payload) {
+      const changed = windowFocused !== payload;
+      if (changed) {
         debugLog("app.runtime", "app focus changed", {
           focused: payload,
           documentSays: typeof document !== "undefined" ? document.hasFocus() : null,
         });
       }
       windowFocused = payload;
+      if (changed) {
+        for (const listener of [...focusListeners]) {
+          listener(payload);
+        }
+      }
     })
     .catch(() => {});
 }

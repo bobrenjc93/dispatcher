@@ -17,7 +17,7 @@ import {
   type TerminalVisualChangeSummary,
   type TerminalVisualTextSnapshot,
 } from "../lib/terminalScreenshotHash";
-import { resolveTerminalScreenshotStatus } from "../lib/terminalScreenshotStatus";
+import { isTabWatched, resolveTerminalScreenshotStatus } from "../lib/terminalScreenshotStatus";
 import { debugLog, previewDebugText } from "../lib/debugLog";
 import {
   announcesAttention,
@@ -32,7 +32,7 @@ import {
   shouldNotifyOnInaction,
 } from "../lib/inactionNotification";
 import { bounceDockForAttention, shouldBounceDock } from "../lib/dockAttention";
-import { isAppFocused } from "../lib/appFocus";
+import { isAppFocused, onAppFocusChange } from "../lib/appFocus";
 import { isSnoozeActive } from "../lib/snooze";
 import { pushAttentionNotification } from "../lib/pushNotify";
 import {
@@ -791,7 +791,8 @@ export function useTerminalScreenshotMonitor() {
         || lastUserInputAt > 0
         || lastOutputAt > 0;
       const isActiveTab = args.activeTabRootTerminalId === args.tabRootTerminalId;
-      refreshAcknowledgementWhileWatched(args.tabRootTerminalId, isActiveTab, args.now);
+      const isWatched = isTabWatched({ isActiveTab, appFocused: isAppFocused() });
+      refreshAcknowledgementWhileWatched(args.tabRootTerminalId, isWatched, args.now);
       const acknowledgedTime = acknowledgedAt.get(args.tabRootTerminalId) ?? 0;
       const {
         hasAcknowledgedCurrentOutput,
@@ -807,7 +808,7 @@ export function useTerminalScreenshotMonitor() {
         nextLongInactive,
       } = resolveTerminalScreenshotStatus({
         hasDetectedActivity,
-        isActiveTab,
+        isWatched,
         changed,
         ignoreVisualChange: ignoreTimestampResizeActivity,
         now: args.now,
@@ -918,6 +919,7 @@ export function useTerminalScreenshotMonitor() {
         focusVisualSuppressionUntil: focusVisualSuppressions.get(args.tabRootTerminalId)?.until ?? null,
         hasDetectedActivity,
         isActiveTab,
+        isWatched,
         lastUserInputAt,
         lastOutputAt,
         effectiveChangedAt,
@@ -972,14 +974,14 @@ export function useTerminalScreenshotMonitor() {
      * them would demand attention twenty seconds later, about output they had
      * already read. Watching means both: the tab is the open one *and* the
      * window is in front of the user, since a tab left open behind another app
-     * is not being read.
+     * is not being read (`isTabWatched`).
      */
     const refreshAcknowledgementWhileWatched = (
       tabRootTerminalId: string,
-      isActiveTab: boolean,
+      isWatched: boolean,
       now: number
     ) => {
-      if (isActiveTab && isAppFocused()) {
+      if (isWatched) {
         acknowledgedAt.set(tabRootTerminalId, now);
       }
     };
@@ -1247,7 +1249,8 @@ export function useTerminalScreenshotMonitor() {
             || lastUserInputAt > 0
             || lastOutputAt > 0;
           const isActiveTab = activeTabRootTerminalId === tabRootTerminalId;
-          refreshAcknowledgementWhileWatched(tabRootTerminalId, isActiveTab, now);
+          const isWatched = isTabWatched({ isActiveTab, appFocused: isAppFocused() });
+          refreshAcknowledgementWhileWatched(tabRootTerminalId, isWatched, now);
           const acknowledgedTime = acknowledgedAt.get(tabRootTerminalId) ?? 0;
           const {
             hasAcknowledgedCurrentOutput,
@@ -1263,7 +1266,7 @@ export function useTerminalScreenshotMonitor() {
             nextLongInactive,
           } = resolveTerminalScreenshotStatus({
             hasDetectedActivity,
-            isActiveTab,
+            isWatched,
             changed,
             ignoreVisualChange,
             now,
@@ -1337,6 +1340,7 @@ export function useTerminalScreenshotMonitor() {
             resizeSuppressionTerminalId: activeResizeSuppression?.terminalId ?? null,
             hasDetectedActivity,
             isActiveTab,
+            isWatched,
             lastUserInputAt,
             lastOutputAt,
             effectiveChangedAt,
@@ -1619,6 +1623,36 @@ export function useTerminalScreenshotMonitor() {
       );
     });
 
+    // Leaving the app and coming back to it are acknowledgements too, and
+    // neither can wait for the next sample.
+    //
+    // Leaving: whatever the open tab showed up to this moment has been seen,
+    // including output from the seconds since a sample last stamped it. Without
+    // this a tab that finished just before its user switched away called them
+    // back about it, and a glance shorter than the sample interval never
+    // counted as a look at all.
+    //
+    // Returning: the open tab is in front of them again, so it stops asking
+    // now rather than up to a sample later.
+    const unsubscribeAppFocus = onAppFocusChange((focused) => {
+      const tabRootTerminalId = getActiveTabRootTerminalId();
+      if (!tabRootTerminalId) {
+        return;
+      }
+
+      const now = Date.now();
+      if (!focused) {
+        acknowledgedAt.set(tabRootTerminalId, now);
+        return;
+      }
+      acknowledgeTab(
+        tabRootTerminalId,
+        new Set(Object.keys(useTerminalStore.getState().sessions)),
+        now,
+        "app-focused"
+      );
+    });
+
     const intervalId = window.setInterval(() => {
       void sampleAllTabs();
     }, SCREENSHOT_INTERVAL_MS);
@@ -1627,6 +1661,7 @@ export function useTerminalScreenshotMonitor() {
       isDisposed = true;
       unsubscribeSessions();
       unsubscribeActiveTerminal();
+      unsubscribeAppFocus();
       window.removeEventListener("resize", markWindowResizeSuppression);
       window.removeEventListener("pointerdown", prepareEnabledNotificationSound);
       window.removeEventListener("keydown", prepareEnabledNotificationSound);

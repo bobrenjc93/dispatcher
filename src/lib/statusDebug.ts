@@ -26,6 +26,7 @@ export interface StatusDebugEntry {
   acknowledgedTime?: number;
   hasDetectedActivity?: boolean;
   isActiveTab?: boolean;
+  isWatched?: boolean;
   lastUserInputAt?: number;
   lastOutputAt?: number;
   effectiveChangedAt?: number;
