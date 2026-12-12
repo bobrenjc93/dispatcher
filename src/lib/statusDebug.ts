@@ -27,6 +27,10 @@ export interface StatusDebugEntry {
   hasDetectedActivity?: boolean;
   isActiveTab?: boolean;
   isWatched?: boolean;
+  programState?: string | null;
+  programKind?: string | null;
+  programApp?: string | null;
+  programNewsAt?: number | null;
   lastUserInputAt?: number;
   lastOutputAt?: number;
   effectiveChangedAt?: number;

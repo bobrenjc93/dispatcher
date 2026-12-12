@@ -90,6 +90,7 @@ import {
   hasAttentionMarker,
   noteAttentionRequested,
 } from "./attentionMarker";
+import { applyProgramStatusSnapshot, noteProgramOutput } from "./programStatus";
 import type { ClosedTab, ClosedTabSettings, ClosedTmuxTab } from "./closedTabs";
 import {
   expiredClosedTabs,
@@ -2675,7 +2676,9 @@ function upsertWindowProjection(
           chunks: buffered.length,
         });
         for (const value of buffered) {
-          queueTerminalOutput(terminalId, unescapeTmuxOutput(value));
+          const output = unescapeTmuxOutput(value);
+          noteProgramOutput(terminalId, output);
+          queueTerminalOutput(terminalId, output);
         }
       }
     }
@@ -2705,6 +2708,10 @@ function upsertWindowProjection(
     paneState.cursorStaleSinceOutput = false;
     setPaneAlternateScreen(session, paneState, paneSnapshot.alternateOn, "snapshot");
     paneState.historySize = paneSnapshot.historySize;
+    // What the server remembers the pane's program saying about itself. The
+    // reports themselves went past while nobody was attached, and a repaint
+    // from a capture carries none of them.
+    applyProgramStatusSnapshot(paneState.terminalId, paneSnapshot.programStatus);
     if (
       paneState.initialContentCaptured
       && paneState.historySize !== previousHistorySize
@@ -5921,6 +5928,14 @@ function handleNotification(session: TmuxControlSession, line: string) {
         });
       }
     }
+
+    // What the program says it is doing, where it says so -- for a parked
+    // pane as much as a visible one, since a tab nobody is looking at is the
+    // one its dot is for. The question some programs ask first is not
+    // answered from here: the server has already answered the device
+    // attributes query that follows it, and a reply sent now would arrive as
+    // typing. smux answers it itself.
+    noteProgramOutput(pane.terminalId, output, { now });
 
     pane.outputGeneration += 1;
     pane.lastTmuxOutputAt = now;

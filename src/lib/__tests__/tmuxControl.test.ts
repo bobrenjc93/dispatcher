@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getProgramStatus, resetProgramStatusForTests } from "../programStatus";
 
 const {
   focusTerminalInstanceMock,
@@ -1105,6 +1106,102 @@ describe("tmuxControl", () => {
       paneTerminalId,
       "extended output"
     );
+  });
+
+  it("hears what a pane's program says it is doing", async () => {
+    const transportTerminalId = "transport-program-status";
+    seedTransportTerminal(transportTerminalId);
+    resetProgramStatusForTests();
+
+    await hydrateSingleWindow(transportTerminalId);
+    const { paneTerminalId } = getHydratedTmuxIds();
+    queueTerminalOutputMock.mockClear();
+    expect(getProgramStatus(paneTerminalId)).toBeNull();
+
+    // Claude Code, as tmux escapes it onto the control stream.
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      "%output %1 \\033]7501;state=working:app=claude-code\\007thinking\n"
+    );
+    expect(getProgramStatus(paneTerminalId)).toMatchObject({
+      state: "working",
+      app: "claude-code",
+    });
+    // The pane's terminal still gets every byte; an unknown OSC draws nothing.
+    expect(queueTerminalOutputMock).toHaveBeenCalledWith(
+      paneTerminalId,
+      "\u001b]7501;state=working:app=claude-code\u0007thinking"
+    );
+
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      "%output %1 \\033]7501;state=done:app=claude-code\\007\n"
+    );
+    expect(getProgramStatus(paneTerminalId)).toMatchObject({ state: "done" });
+
+    routeTmuxTransportOutput(transportTerminalId, "%output %1 \\033]7501;state=clear\\007\n");
+    expect(getProgramStatus(paneTerminalId)).toBeNull();
+  });
+
+  it("leaves the question a pane's program asks first to the server", async () => {
+    const transportTerminalId = "transport-program-status-probe";
+    seedTransportTerminal(transportTerminalId);
+    resetProgramStatusForTests();
+
+    await hydrateSingleWindow(transportTerminalId);
+    writeTerminalMock.mockClear();
+
+    // "Do you speak this?", then device attributes. The server has already
+    // answered the second, so an answer to the first from here would arrive
+    // after the program stopped listening, as typing.
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      "%output %1 \\033]7501;?\\007\\033[c\n"
+    );
+    await Promise.resolve();
+
+    expect(getWrittenTmuxCommands().filter((command) => command.includes("7501"))).toEqual([]);
+  });
+
+  it("takes what the server remembers of a pane's program on attach", async () => {
+    const transportTerminalId = "transport-program-status-snapshot";
+    seedTransportTerminal(transportTerminalId);
+    resetProgramStatusForTests();
+
+    routeTmuxTransportOutput(transportTerminalId, TMUX_CONTROL_START);
+    await vi.runOnlyPendingTimersAsync();
+    await vi.runOnlyPendingTimersAsync();
+    // The agent finished before anyone attached: its reports went past
+    // unheard, and smux kept the last of them.
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      [
+        "%begin 1 0",
+        "@1\thappy\t1\t*",
+        "%end 1 0",
+        "%begin 2 0",
+        "@1\t%1\t0\t0\t80\t24\t1\t/Users/bobren\t4\t7\t0\t0\tstate=done:app=codex",
+        "%end 2 0",
+        "",
+      ].join("\n")
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.runOnlyPendingTimersAsync();
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      ["%begin 3 0", "initial screen", "%end 3 0", ""].join("\n")
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const { paneTerminalId } = getHydratedTmuxIds();
+    expect(getProgramStatus(paneTerminalId)).toMatchObject({
+      state: "done",
+      app: "codex",
+      // Already like that when the app arrived: its state, not news.
+      newsAt: 0,
+    });
   });
 
   it("syncs alternate screen mode before replaying hidden TUI pane content", async () => {

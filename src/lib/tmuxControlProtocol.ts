@@ -21,7 +21,7 @@ export function wrapBracketedPaste(text: string): string {
 const TMUX_WINDOW_SNAPSHOT_FORMAT =
   '"#{window_id}\\t#{window_name}\\t#{window_active}\\t#{window_flags}\\t#{host}\\t#{socket_path}\\t#{session_id}\\t#{session_created}\\t#{version}\\t#{smux_version}"';
 const TMUX_PANE_SNAPSHOT_FORMAT =
-  '"#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}"';
+  '"#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}\\t#{pane_program_status}"';
 // The cursor, and with it the two numbers that say where a capture's
 // scrollback ends and its screen begins; see countMissingCaptureRows.
 const TMUX_PANE_CURSOR_FORMAT = '"#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"';
@@ -52,6 +52,13 @@ export interface TmuxPaneSnapshot {
   cursorY: number;
   alternateOn: boolean;
   historySize: number;
+  /**
+   * What the server remembers the pane's program saying about itself, as
+   * `#{pane_program_status}` gives it: report bodies joined by ";", or "none".
+   * Empty from a server that does not know the variable -- stock tmux, or an
+   * smux from before it kept them. See applyProgramStatusSnapshot.
+   */
+  programStatus?: string;
 }
 
 export function buildTmuxWindowSnapshotCommand(targetWindowId?: string): string {
@@ -450,6 +457,7 @@ export function parseTmuxPaneSnapshot(line: string): TmuxPaneSnapshot | null {
     cursorY = "0",
     alternateOn = "0",
     historySize = "0",
+    programStatus = "",
   ] = line.split("\t");
   if (!windowId || !paneId || left === undefined || top === undefined || width === undefined || height === undefined || activeFlag === undefined) {
     return null;
@@ -479,6 +487,7 @@ export function parseTmuxPaneSnapshot(line: string): TmuxPaneSnapshot | null {
     cursorY: parsedCursorY,
     alternateOn: alternateOn === "1",
     historySize: Math.max(0, Math.floor(parsedHistorySize)),
+    programStatus: programStatus.trim() || undefined,
   };
 }
 

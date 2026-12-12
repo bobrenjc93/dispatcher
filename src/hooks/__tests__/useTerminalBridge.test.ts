@@ -194,6 +194,7 @@ import {
 import { useLayoutStore } from "../../stores/useLayoutStore";
 import { useTerminalStore } from "../../stores/useTerminalStore";
 import { invoke } from "@tauri-apps/api/core";
+import { getProgramStatus, resetProgramStatusForTests } from "../../lib/programStatus";
 import { setReplicaCount } from "../../lib/replication";
 import {
   clearStatusResizeSuppressionsForTests,
@@ -420,6 +421,97 @@ describe("useTerminalBridge synthetic input", () => {
       "routed passthrough",
       expect.any(Function)
     );
+  });
+
+  it("tells a local shell's program it is listening, before the terminal answers anything else", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(1_000_000);
+      resetProgramStatusForTests();
+      ensureTerminalScreenshotTarget("term-status-probe");
+      expect(createdChannels).toHaveLength(1);
+      // The PTY is attached; a moment later, what arrives is live.
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.setSystemTime(1_001_000);
+      writeTerminalMock.mockClear();
+
+      // Claude Code's question, then the device-attributes query whose answer
+      // it measures ours against.
+      createdChannels[0].onmessage?.({
+        terminal_id: "term-status-probe",
+        data: "\u001b]7501;?\u0007\u001b[c",
+      });
+
+      // Written straight away, before the chunk has even been handed to xterm
+      // -- which is what answers device attributes, a frame from now.
+      expect(writeTerminalMock).toHaveBeenCalledTimes(1);
+      expect(writeTerminalMock).toHaveBeenCalledWith("term-status-probe", "\u001b]7501;?\u0007");
+
+      // pi asks with the other terminator, and is answered in kind.
+      createdChannels[0].onmessage?.({
+        terminal_id: "term-status-probe",
+        data: "\u001b]7501;?\u001b\\\u001b[c",
+      });
+      expect(writeTerminalMock).toHaveBeenLastCalledWith(
+        "term-status-probe",
+        "\u001b]7501;?\u001b\\"
+      );
+
+      createdChannels[0].onmessage?.({
+        terminal_id: "term-status-probe",
+        data: "\u001b]7501;state=working:app=claude-code\u0007",
+      });
+      expect(getProgramStatus("term-status-probe")).toMatchObject({
+        state: "working",
+        app: "claude-code",
+      });
+    } finally {
+      vi.useRealTimers();
+      disposeTerminalInstance("term-status-probe");
+    }
+  });
+
+  it("does not answer a question replayed from before a reload", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(2_000_000);
+      resetProgramStatusForTests();
+      ensureTerminalScreenshotTarget("term-status-replay");
+      writeTerminalMock.mockClear();
+
+      // Reattaching replays what an earlier page already saw, ahead of the
+      // attach call returning: a question answered long ago, and the report
+      // that followed it.
+      createdChannels[0].onmessage?.({
+        terminal_id: "term-status-replay",
+        data: "\u001b]7501;?\u0007\u001b[c\u001b]7501;state=done:app=claude-code\u0007",
+      });
+
+      // An answer now would land in whatever is running as typing.
+      expect(writeTerminalMock).not.toHaveBeenCalled();
+      // The report still says what state the program is in -- just not that
+      // it got there a moment ago.
+      expect(getProgramStatus("term-status-replay")).toMatchObject({ state: "done", newsAt: 0 });
+    } finally {
+      vi.useRealTimers();
+      disposeTerminalInstance("term-status-replay");
+    }
+  });
+
+  it("keeps a terminal's channel alive when handling its output throws", () => {
+    ensureTerminalScreenshotTarget("term-channel-guard");
+    globalThis.__dispatcherTmuxTransportOutputRouter = () => {
+      throw new Error("boom");
+    };
+
+    // A Tauri channel counts a message off only after its handler returns, so
+    // an exception that escapes here stops every later message for good.
+    expect(() =>
+      createdChannels[0].onmessage?.({ terminal_id: "term-channel-guard", data: "output" })
+    ).not.toThrow();
+
+    disposeTerminalInstance("term-channel-guard");
   });
 
   it("resizes an existing xterm frontend to match a tmux pane grid", () => {

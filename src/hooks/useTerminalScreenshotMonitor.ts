@@ -17,7 +17,20 @@ import {
   type TerminalVisualChangeSummary,
   type TerminalVisualTextSnapshot,
 } from "../lib/terminalScreenshotHash";
-import { isTabWatched, resolveTerminalScreenshotStatus } from "../lib/terminalScreenshotStatus";
+import {
+  applyProgramStatus,
+  hasWorkingReportGoneSilent,
+  isTabWatched,
+  resolveTabProgramStatus,
+  resolveTerminalScreenshotStatus,
+  type TabProgramStatus,
+} from "../lib/terminalScreenshotStatus";
+import {
+  getProgramStatus,
+  onProgramStatusChange,
+  pruneProgramStatus,
+  type ProgramStatusSummary,
+} from "../lib/programStatus";
 import { debugLog, previewDebugText } from "../lib/debugLog";
 import {
   announcesAttention,
@@ -540,6 +553,7 @@ export function useTerminalScreenshotMonitor() {
     const lastArtifactAt = new Map<string, number>();
     const notificationEnabledByTab = new Map<string, boolean>();
     const lastNotifiedChangedAt = new Map<string, number>();
+    const silentWorkingReports = new Set<string>();
     const scheduledSamples = new Set<number>();
     let lastGlobalArtifactAt = 0;
     let visualSampleCursor = 0;
@@ -558,7 +572,57 @@ export function useTerminalScreenshotMonitor() {
       lastArtifactAt.delete(tabRootTerminalId);
       notificationEnabledByTab.delete(tabRootTerminalId);
       lastNotifiedChangedAt.delete(tabRootTerminalId);
+      silentWorkingReports.delete(tabRootTerminalId);
     };
+
+    /**
+     * What the tab's own programs say it is doing, if they say anything.
+     *
+     * Claude Code, Codex and pi report it outright (programStatus.ts), and a
+     * tab that does is no longer judged by how quiet it has gone. Null for
+     * everything else -- a shell, `make` -- which has only its silence.
+     */
+    const readTabProgramStatus = (args: {
+      tabRootTerminalId: string;
+      terminalIds: readonly string[];
+      acknowledgedTime: number;
+      now: number;
+      /** When the tab last produced any output at all. */
+      lastHeardAt: number;
+    }): TabProgramStatus | null => {
+      const statuses = [...new Set(args.terminalIds)]
+        .map((terminalId) => getProgramStatus(terminalId))
+        .filter((status): status is ProgramStatusSummary => status !== null);
+      const program = resolveTabProgramStatus({
+        statuses,
+        acknowledgedTime: args.acknowledgedTime,
+      });
+      if (
+        program?.state === "working"
+        && hasWorkingReportGoneSilent({
+          now: args.now,
+          since: program.since,
+          lastHeardAt: args.lastHeardAt,
+        })
+      ) {
+        if (!silentWorkingReports.has(args.tabRootTerminalId)) {
+          silentWorkingReports.add(args.tabRootTerminalId);
+          debugLog("status.program", "set aside a working report that has gone silent", {
+            tabRootTerminalId: args.tabRootTerminalId,
+            app: program.app ?? null,
+            since: program.since,
+            lastHeardAt: args.lastHeardAt,
+          });
+        }
+        return null;
+      }
+      silentWorkingReports.delete(args.tabRootTerminalId);
+      return program;
+    };
+
+    /** Whether any program in the tab reports itself at all. */
+    const tabReportsItself = (terminalIds: readonly string[]) =>
+      terminalIds.some((terminalId) => getProgramStatus(terminalId) !== null);
 
     const maybeNotifyForInaction = (args: {
       tabRootTerminalId: string;
@@ -570,6 +634,13 @@ export function useTerminalScreenshotMonitor() {
       staleStartedAt: number;
       effectiveChangedAt: number;
       hasAcknowledgedCurrentOutput: boolean;
+      /**
+       * Set for a tab whose program reports itself. "news": it has stopped to
+       * say something -- finished, failed, blocked. "none": it is working, or
+       * at rest with nothing to announce, and there is nothing to notify
+       * about however quiet it is. Unset for a tab judged by its silence.
+       */
+      programNews?: "news" | "none";
     }) => {
       // The chime and the push are separate switches over one event. Both are
       // folded into `enabled` so the arming and de-duplication below happen
@@ -590,6 +661,13 @@ export function useTerminalScreenshotMonitor() {
         lastNotifiedChangedAt.set(args.tabRootTerminalId, args.effectiveChangedAt);
         return;
       }
+      if (args.programNews === "none") {
+        return;
+      }
+      // The program said it stopped. That is the answer the quiet period and
+      // the attention marker were each half of a guess at, so neither is
+      // consulted.
+      const saidSo = args.programNews === "news";
 
       // One event, two audiences. The chime comes out of the machine you are
       // sitting at, so anything saying you are already here — Dispatcher
@@ -613,8 +691,10 @@ export function useTerminalScreenshotMonitor() {
       // exactly like finishing, which is how a tab still working came to be
       // announced as idle six times in one afternoon. A marker needs no
       // waiting period -- it is already the answer the timer was guessing at.
-      let askedAt = peekAttentionRequest(args.tabRootTerminalId, notifiedChangedAt);
-      const announces = announcesAttention(args.tabRootTerminalId);
+      let askedAt = saidSo
+        ? null
+        : peekAttentionRequest(args.tabRootTerminalId, notifiedChangedAt);
+      const announces = saidSo ? false : announcesAttention(args.tabRootTerminalId);
       // Asked, then carried on. The pause it announced has ended, so the
       // request is spent -- keeping it would pair a stale marker with whatever
       // quiet stretch came next and call that a finish.
@@ -674,7 +754,9 @@ export function useTerminalScreenshotMonitor() {
       }
 
       lastNotifiedChangedAt.set(args.tabRootTerminalId, args.effectiveChangedAt);
-      debugLog("status.notification", askedAt !== null ? "terminal asked for you" : "terminal became inactive", {
+      debugLog("status.notification", saidSo
+        ? "program reported it stopped"
+        : askedAt !== null ? "terminal asked for you" : "terminal became inactive", {
         tabRootTerminalId: args.tabRootTerminalId,
         title: args.title,
         effectiveChangedAt: args.effectiveChangedAt,
@@ -702,6 +784,8 @@ export function useTerminalScreenshotMonitor() {
       wasNeedsAttention: boolean;
       nextNeedsAttention: boolean;
       isActiveTab: boolean;
+      /** The tab's program reported this itself, so there is no guess to second. */
+      saidSo: boolean;
     }) => {
       if (!shouldBounceDock({
         enabled: args.enabled,
@@ -716,7 +800,8 @@ export function useTerminalScreenshotMonitor() {
       // signal -- six bounces in four minutes for a tab that was thinking, not
       // finished, because this path never learned what the other one did.
       if (
-        !shouldTrustQuiet({
+        !args.saidSo
+        && !shouldTrustQuiet({
           announces: announcesAttention(args.tabRootTerminalId),
           hasPendingRequest:
             peekAttentionRequest(args.tabRootTerminalId, 0) !== null,
@@ -786,27 +871,28 @@ export function useTerminalScreenshotMonitor() {
         lastUserInputAt,
         ignoreTimestampResizeActivity ? 0 : lastOutputAt
       );
+      const programTerminalIds = [...terminalIds, ...statusTerminalIds];
       const hasDetectedActivity =
         latestSessions.some((session) => session.hasDetectedActivity)
         || lastUserInputAt > 0
-        || lastOutputAt > 0;
+        || lastOutputAt > 0
+        || tabReportsItself(programTerminalIds);
       const isActiveTab = args.activeTabRootTerminalId === args.tabRootTerminalId;
       const isWatched = isTabWatched({ isActiveTab, appFocused: isAppFocused() });
       refreshAcknowledgementWhileWatched(args.tabRootTerminalId, isWatched, args.now);
       const acknowledgedTime = acknowledgedAt.get(args.tabRootTerminalId) ?? 0;
-      const {
-        hasAcknowledgedCurrentOutput,
-        idleStartedAt,
-        staleStartedAt,
-        brownStartedAt,
-        changedForStatus,
-        shouldKeepAttentionUntilFocus,
-        shouldKeepBrownUntilInput,
-        shouldKeepLongInactiveUntilInput,
-        nextNeedsAttention,
-        nextPossiblyDone,
-        nextLongInactive,
-      } = resolveTerminalScreenshotStatus({
+      const tabProgram = readTabProgramStatus({
+        tabRootTerminalId: args.tabRootTerminalId,
+        terminalIds: programTerminalIds,
+        acknowledgedTime,
+        now: args.now,
+        lastHeardAt: latestSessions.reduce(
+          (latest, session) =>
+            Math.max(latest, session.lastOutputAt ?? 0, session.lastLivenessAt ?? 0),
+          0
+        ),
+      });
+      const statusInput = applyProgramStatus({
         hasDetectedActivity,
         isWatched,
         changed,
@@ -836,7 +922,20 @@ export function useTerminalScreenshotMonitor() {
         wasLongInactive: latestSessions.some((session) => session.isLongInactive),
         inactivityMs: resolveInactivityThresholdMs(latestStore.sessions[args.tabRootTerminalId]?.inactivityThresholdMs),
         longInactivityMs: SCREENSHOT_LONG_INACTIVITY_MS,
-      });
+      }, tabProgram);
+      const {
+        hasAcknowledgedCurrentOutput,
+        idleStartedAt,
+        staleStartedAt,
+        brownStartedAt,
+        changedForStatus,
+        shouldKeepAttentionUntilFocus,
+        shouldKeepBrownUntilInput,
+        shouldKeepLongInactiveUntilInput,
+        nextNeedsAttention,
+        nextPossiblyDone,
+        nextLongInactive,
+      } = resolveTerminalScreenshotStatus(statusInput);
       const tabRootSession = latestStore.sessions[args.tabRootTerminalId];
       noteStatusHistory(args.tabRootTerminalId, {
         now: args.now,
@@ -871,8 +970,14 @@ export function useTerminalScreenshotMonitor() {
           hasDetectedActivity,
           now: args.now,
           staleStartedAt,
-          effectiveChangedAt,
+          effectiveChangedAt: statusInput.effectiveChangedAt,
           hasAcknowledgedCurrentOutput,
+          programNews:
+            tabProgram === null
+              ? undefined
+              : tabProgram.state !== "working" && tabProgram.newsAt > 0
+                ? "news"
+                : "none",
         });
         maybeBounceDockForAttention({
           tabRootTerminalId: args.tabRootTerminalId,
@@ -881,6 +986,7 @@ export function useTerminalScreenshotMonitor() {
           wasNeedsAttention: latestSessions.some((session) => session.isNeedsAttention),
           nextNeedsAttention,
           isActiveTab,
+          saidSo: tabProgram !== null,
         });
       }
       const statusDotSemantic = getStatusDotSemantic({
@@ -897,6 +1003,7 @@ export function useTerminalScreenshotMonitor() {
         nextNeedsAttention ? "attention" : "no-attention",
         nextPossiblyDone ? "done" : "not-done",
         nextLongInactive ? "long-idle" : "not-long-idle",
+        tabProgram ? `says-${tabProgram.state}` : "silent",
       ].join("|");
       const previousStatusSnapshot = previousStatusSnapshots.get(args.tabRootTerminalId) ?? null;
       const statusTransitioned = previousStatusSnapshot !== nextStatusSnapshot;
@@ -944,6 +1051,10 @@ export function useTerminalScreenshotMonitor() {
         reason: args.reason,
         timestampOnlyStatus,
         backendKinds: [...new Set(latestSessions.map((session) => session.backendKind))],
+        programState: tabProgram?.state ?? null,
+        programKind: tabProgram?.kind ?? null,
+        programApp: tabProgram?.app ?? null,
+        programNewsAt: tabProgram?.newsAt ?? null,
       };
 
       if (statusTransitioned) {
@@ -1244,27 +1355,28 @@ export function useTerminalScreenshotMonitor() {
               ? now
               : (lastChangedAt.get(tabRootTerminalId) ?? now);
           const effectiveChangedAt = Math.max(changedAt, lastUserInputAt, lastOutputAt);
+          const programTerminalIds = [...terminalIds, ...statusTerminalIds];
           const hasDetectedActivity =
             latestSessions.some((session) => session.hasDetectedActivity)
             || lastUserInputAt > 0
-            || lastOutputAt > 0;
+            || lastOutputAt > 0
+            || tabReportsItself(programTerminalIds);
           const isActiveTab = activeTabRootTerminalId === tabRootTerminalId;
           const isWatched = isTabWatched({ isActiveTab, appFocused: isAppFocused() });
           refreshAcknowledgementWhileWatched(tabRootTerminalId, isWatched, now);
           const acknowledgedTime = acknowledgedAt.get(tabRootTerminalId) ?? 0;
-          const {
-            hasAcknowledgedCurrentOutput,
-            idleStartedAt,
-            staleStartedAt,
-            brownStartedAt,
-            changedForStatus: resolvedChangedForStatus,
-            shouldKeepAttentionUntilFocus,
-            shouldKeepBrownUntilInput,
-            shouldKeepLongInactiveUntilInput,
-            nextNeedsAttention,
-            nextPossiblyDone,
-            nextLongInactive,
-          } = resolveTerminalScreenshotStatus({
+          const tabProgram = readTabProgramStatus({
+            tabRootTerminalId,
+            terminalIds: programTerminalIds,
+            acknowledgedTime,
+            now,
+            lastHeardAt: latestSessions.reduce(
+              (latest, session) =>
+                Math.max(latest, session.lastOutputAt ?? 0, session.lastLivenessAt ?? 0),
+              0
+            ),
+          });
+          const statusInput = applyProgramStatus({
             hasDetectedActivity,
             isWatched,
             changed,
@@ -1279,7 +1391,20 @@ export function useTerminalScreenshotMonitor() {
             wasLongInactive: latestSessions.some((session) => session.isLongInactive),
             inactivityMs: resolveInactivityThresholdMs(latestStore.sessions[tabRootTerminalId]?.inactivityThresholdMs),
             longInactivityMs: SCREENSHOT_LONG_INACTIVITY_MS,
-          });
+          }, tabProgram);
+          const {
+            hasAcknowledgedCurrentOutput,
+            idleStartedAt,
+            staleStartedAt,
+            brownStartedAt,
+            changedForStatus: resolvedChangedForStatus,
+            shouldKeepAttentionUntilFocus,
+            shouldKeepBrownUntilInput,
+            shouldKeepLongInactiveUntilInput,
+            nextNeedsAttention,
+            nextPossiblyDone,
+            nextLongInactive,
+          } = resolveTerminalScreenshotStatus(statusInput);
           const tabRootSession = latestStore.sessions[tabRootTerminalId];
           noteStatusHistory(tabRootTerminalId, {
             now,
@@ -1294,8 +1419,14 @@ export function useTerminalScreenshotMonitor() {
             hasDetectedActivity,
             now,
             staleStartedAt,
-            effectiveChangedAt,
+            effectiveChangedAt: statusInput.effectiveChangedAt,
             hasAcknowledgedCurrentOutput,
+            programNews:
+              tabProgram === null
+                ? undefined
+                : tabProgram.state !== "working" && tabProgram.newsAt > 0
+                  ? "news"
+                  : "none",
           });
           maybeBounceDockForAttention({
             tabRootTerminalId,
@@ -1304,6 +1435,7 @@ export function useTerminalScreenshotMonitor() {
             wasNeedsAttention: latestSessions.some((session) => session.isNeedsAttention),
             nextNeedsAttention,
             isActiveTab,
+            saidSo: tabProgram !== null,
           });
           const statusDotSemantic = getStatusDotSemantic({
             hasDetectedActivity,
@@ -1319,6 +1451,7 @@ export function useTerminalScreenshotMonitor() {
             nextNeedsAttention ? "attention" : "no-attention",
             nextPossiblyDone ? "done" : "not-done",
             nextLongInactive ? "long-idle" : "not-long-idle",
+            tabProgram ? `says-${tabProgram.state}` : "silent",
           ].join("|");
           const previousStatusSnapshot = previousStatusSnapshots.get(tabRootTerminalId) ?? null;
           const statusTransitioned = previousStatusSnapshot !== nextStatusSnapshot;
@@ -1364,6 +1497,10 @@ export function useTerminalScreenshotMonitor() {
             visualSampled: true,
             timestampOnlyStatus: false,
             backendKinds: [...new Set(latestSessions.map((session) => session.backendKind))],
+            programState: tabProgram?.state ?? null,
+            programKind: tabProgram?.kind ?? null,
+            programApp: tabProgram?.app ?? null,
+            programNewsAt: tabProgram?.newsAt ?? null,
           };
           if (ignoreVisualChange) {
             debugLog("status.monitor", "ignored focus-only visual change", statusDebugDetails);
@@ -1606,8 +1743,16 @@ export function useTerminalScreenshotMonitor() {
       }
 
       lastSessionSignature = nextSignature;
+      pruneProgramStatus(new Set(Object.keys(state.sessions)));
       scheduleSample(0);
       scheduleSample(500);
+    });
+    // A program saying it has started, stopped or been blocked is the whole
+    // point of asking it, and should not wait up to a sample interval to
+    // show. Twice, because a sample already in flight swallows the first.
+    const unsubscribeProgramStatus = onProgramStatusChange(() => {
+      scheduleSample(0);
+      scheduleSample(250);
     });
     const unsubscribeActiveTerminal = useTerminalStore.subscribe((state, previousState) => {
       if (state.activeTerminalId === previousState.activeTerminalId) {
@@ -1662,6 +1807,7 @@ export function useTerminalScreenshotMonitor() {
       unsubscribeSessions();
       unsubscribeActiveTerminal();
       unsubscribeAppFocus();
+      unsubscribeProgramStatus();
       window.removeEventListener("resize", markWindowResizeSuppression);
       window.removeEventListener("pointerdown", prepareEnabledNotificationSound);
       window.removeEventListener("keydown", prepareEnabledNotificationSound);

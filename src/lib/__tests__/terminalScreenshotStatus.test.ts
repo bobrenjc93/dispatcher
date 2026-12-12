@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  PROGRAM_WORKING_SILENCE_LIMIT_MS,
+  applyProgramStatus,
+  hasWorkingReportGoneSilent,
   isTabWatched,
+  resolveTabProgramStatus,
   resolveTerminalScreenshotStatus,
+  type TabProgramStatus,
   type TerminalScreenshotStatusInput,
 } from "../terminalScreenshotStatus";
+import type { ProgramStatusSummary } from "../programStatus";
 
 const INACTIVITY_MS = 10_000;
 const LONG_INACTIVITY_MS = 60 * 60 * 1000;
@@ -390,5 +396,287 @@ describe("a tab whose only news is the user's own typing", () => {
       now: 20_000,
     });
     expect(state.isNeedsAttention).toBe(true);
+  });
+});
+
+describe("a tab whose program reports itself", () => {
+  // A tab judged by its silence, as the monitor would describe it: last
+  // changed at t=1s, twenty seconds ago, with a ten second threshold.
+  const silent: TerminalScreenshotStatusInput = {
+    hasDetectedActivity: true,
+    isWatched: false,
+    changed: false,
+    now: 20_000,
+    effectiveChangedAt: 1_000,
+    acknowledgedTime: 0,
+    lastLivenessAt: 0,
+    hasOutputSinceUserInput: true,
+    wasNeedsAttention: false,
+    wasPossiblyDone: false,
+    wasLongInactive: false,
+    inactivityMs: INACTIVITY_MS,
+    longInactivityMs: LONG_INACTIVITY_MS,
+  };
+  const program = (patch: Partial<TabProgramStatus>): TabProgramStatus => ({
+    state: "working",
+    since: 0,
+    newsAt: 0,
+    ...patch,
+  });
+  const resolve = (
+    says: TabProgramStatus | null,
+    patch: Partial<TerminalScreenshotStatusInput> = {}
+  ) => resolveTerminalScreenshotStatus(applyProgramStatus({ ...silent, ...patch }, says));
+
+  it("is judged by its silence when it says nothing", () => {
+    const input = { ...silent };
+    expect(applyProgramStatus(input, null)).toBe(input);
+    expect(resolve(null)).toMatchObject({ nextNeedsAttention: true });
+  });
+
+  it("stays green while it says it is working, however quiet it has gone", () => {
+    // Twenty seconds without a change, twice the threshold: thinking, or
+    // waiting on a tool. Silence called this finished.
+    expect(resolve(program({ state: "working", since: 1_000 }))).toMatchObject({
+      nextNeedsAttention: false,
+      nextPossiblyDone: false,
+      nextLongInactive: false,
+    });
+    // Hours of it, too.
+    expect(
+      resolve(program({ state: "working", since: 1_000 }), { now: 5 * 60 * 60 * 1000 })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: false, nextLongInactive: false });
+  });
+
+  it("goes green again from brown or from asking, the moment it starts", () => {
+    expect(
+      resolve(program({ state: "working", since: 19_000 }), { wasPossiblyDone: true })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: false });
+    expect(
+      resolve(program({ state: "working", since: 19_000 }), { wasNeedsAttention: true })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: false });
+    expect(
+      resolve(program({ state: "working", since: 19_000 }), { wasLongInactive: true })
+    ).toMatchObject({ nextLongInactive: false });
+  });
+
+  it("asks for its user the moment it finishes unseen, with no waiting period", () => {
+    // Finished at t=19.9s; it is t=20s. The tab's threshold is ten seconds
+    // and has not begun to matter.
+    expect(
+      resolve(program({ state: "done", since: 19_900, newsAt: 19_900 }), { acknowledgedTime: 5_000 })
+    ).toMatchObject({
+      hasAcknowledgedCurrentOutput: false,
+      staleStartedAt: 19_900,
+      nextNeedsAttention: true,
+      nextPossiblyDone: false,
+    });
+  });
+
+  it("asks the same way when it is blocked on a prompt, or has failed", () => {
+    for (const state of ["blocked", "error"] as const) {
+      expect(
+        resolve(program({ state, kind: "permission", since: 19_900, newsAt: 19_900 }))
+      ).toMatchObject({ nextNeedsAttention: true });
+    }
+  });
+
+  it("goes straight to brown when it finishes in front of its user", () => {
+    expect(
+      resolve(program({ state: "done", since: 19_900, newsAt: 19_900 }), {
+        isWatched: true,
+        acknowledgedTime: 20_000,
+      })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: true });
+  });
+
+  it("stops asking once it has been looked at", () => {
+    expect(
+      resolve(program({ state: "done", since: 10_000, newsAt: 10_000 }), {
+        acknowledgedTime: 15_000,
+        // Looking clears the flag in the store before the next sample.
+        wasNeedsAttention: false,
+      })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: true });
+  });
+
+  it("keeps asking until then", () => {
+    expect(
+      resolve(program({ state: "done", since: 10_000, newsAt: 10_000 }), {
+        now: 10 * 60 * 60 * 1000,
+        wasNeedsAttention: true,
+      })
+    ).toMatchObject({ nextNeedsAttention: true, nextLongInactive: false });
+  });
+
+  it("asks about a turn that started and finished between two looks at the tab", () => {
+    // Brown from the turn before. The next prompt was answered inside one
+    // sample interval, so the monitor never saw it working -- only that it is
+    // done again, later than anyone last looked.
+    expect(
+      resolve(program({ state: "done", since: 19_000, newsAt: 19_000 }), {
+        acknowledgedTime: 12_000,
+        wasPossiblyDone: true,
+      })
+    ).toMatchObject({ nextNeedsAttention: true, nextPossiblyDone: false });
+    // Grey from long ago, likewise.
+    expect(
+      resolve(program({ state: "done", since: 19_000, newsAt: 19_000 }), {
+        acknowledgedTime: 12_000,
+        wasLongInactive: true,
+      })
+    ).toMatchObject({ nextNeedsAttention: true, nextLongInactive: false });
+  });
+
+  it("is brown at rest with nothing to announce, and never asks", () => {
+    // An agent sitting at its prompt, freshly started.
+    expect(resolve(program({ state: "idle", since: 19_000 }))).toMatchObject({
+      hasAcknowledgedCurrentOutput: true,
+      nextNeedsAttention: false,
+      nextPossiblyDone: true,
+    });
+    // And one found already finished when the app attached: when it finished
+    // is unknown, so it is not news.
+    expect(resolve(program({ state: "done", since: 19_000, newsAt: 0 }))).toMatchObject({
+      nextNeedsAttention: false,
+      nextPossiblyDone: true,
+    });
+  });
+
+  it("ages from brown to grey when left alone", () => {
+    expect(
+      resolve(program({ state: "idle", since: 19_000 }), {
+        now: 19_000 + LONG_INACTIVITY_MS,
+        wasPossiblyDone: true,
+      })
+    ).toMatchObject({ nextPossiblyDone: false, nextLongInactive: true });
+  });
+
+  it("does not withdraw an unseen finish by going idle afterwards", () => {
+    expect(
+      resolve(program({ state: "idle", since: 19_500, newsAt: 15_000 }), {
+        acknowledgedTime: 5_000,
+        wasNeedsAttention: true,
+      })
+    ).toMatchObject({ nextNeedsAttention: true });
+  });
+
+  it("is not turned green by output or typing once it has said it stopped", () => {
+    // A finished agent repainting its frame, and its prompt being typed into.
+    expect(
+      resolve(program({ state: "done", since: 10_000, newsAt: 10_000 }), {
+        isWatched: true,
+        acknowledgedTime: 20_000,
+        changed: true,
+        effectiveChangedAt: 20_000,
+        lastLivenessAt: 20_000,
+        wasPossiblyDone: true,
+      })
+    ).toMatchObject({ nextNeedsAttention: false, nextPossiblyDone: true });
+  });
+
+  it("ignores the tab's own threshold", () => {
+    const hour = 60 * 60 * 1000;
+    expect(
+      resolve(program({ state: "done", since: 19_900, newsAt: 19_900 }), { inactivityMs: hour })
+    ).toMatchObject({ nextNeedsAttention: true });
+  });
+
+  it("counts as activity even with no output seen yet", () => {
+    expect(applyProgramStatus({ ...silent, hasDetectedActivity: false }, program({ state: "idle" })))
+      .toMatchObject({ hasDetectedActivity: true });
+    expect(applyProgramStatus({ ...silent, hasDetectedActivity: false }, program({ state: "working" })))
+      .toMatchObject({ hasDetectedActivity: true });
+  });
+});
+
+describe("resolveTabProgramStatus", () => {
+  const says = (patch: Partial<ProgramStatusSummary>): ProgramStatusSummary => ({
+    state: "idle",
+    since: 0,
+    newsAt: 0,
+    ...patch,
+  });
+
+  it("is nothing for a tab whose programs say nothing", () => {
+    expect(resolveTabProgramStatus({ statuses: [], acknowledgedTime: 0 })).toBeNull();
+  });
+
+  it("passes a single pane through", () => {
+    expect(
+      resolveTabProgramStatus({
+        statuses: [says({ state: "blocked", kind: "permission", app: "claude-code", since: 5, newsAt: 5 })],
+        acknowledgedTime: 0,
+      })
+    ).toMatchObject({ state: "blocked", kind: "permission", app: "claude-code", newsAt: 5 });
+  });
+
+  it("puts a pane that finished unseen ahead of one still working", () => {
+    expect(
+      resolveTabProgramStatus({
+        statuses: [
+          says({ state: "working", since: 1_000 }),
+          says({ state: "done", since: 2_000, newsAt: 2_000 }),
+        ],
+        acknowledgedTime: 1_500,
+      })
+    ).toMatchObject({ state: "done", newsAt: 2_000 });
+  });
+
+  it("is as busy as its busiest pane once the finished one has been seen", () => {
+    expect(
+      resolveTabProgramStatus({
+        statuses: [
+          says({ state: "working", since: 1_000 }),
+          says({ state: "done", since: 2_000, newsAt: 2_000 }),
+        ],
+        acknowledgedTime: 3_000,
+      })
+    ).toMatchObject({ state: "working", newsAt: 0 });
+  });
+
+  it("shows the pane that needs someone, of several at rest", () => {
+    expect(
+      resolveTabProgramStatus({
+        statuses: [
+          says({ state: "done", since: 2_000, newsAt: 2_000 }),
+          says({ state: "blocked", kind: "question", since: 1_000, newsAt: 1_000 }),
+          says({ state: "idle", since: 3_000 }),
+        ],
+        acknowledgedTime: 0,
+      })
+    ).toMatchObject({ state: "blocked", kind: "question", newsAt: 2_000 });
+  });
+
+  it("carries no news for panes that all came to rest unwitnessed", () => {
+    expect(
+      resolveTabProgramStatus({
+        statuses: [says({ state: "done", since: 9_000 }), says({ state: "idle", since: 9_000 })],
+        acknowledgedTime: 0,
+      })
+    ).toMatchObject({ state: "done", newsAt: 0 });
+  });
+});
+
+describe("hasWorkingReportGoneSilent", () => {
+  it("trusts a working report while the tab is still making any noise", () => {
+    expect(
+      hasWorkingReportGoneSilent({ now: 10 * 60 * 60 * 1000, since: 0, lastHeardAt: 10 * 60 * 60 * 1000 - 1_000 })
+    ).toBe(false);
+  });
+
+  it("gives a report that has just been made its full allowance", () => {
+    expect(hasWorkingReportGoneSilent({ now: 60_000, since: 30_000, lastHeardAt: 0 })).toBe(false);
+  });
+
+  it("sets aside one whose program has not made a sound in minutes", () => {
+    // Killed mid-turn, it never got to say it stopped.
+    expect(
+      hasWorkingReportGoneSilent({
+        now: PROGRAM_WORKING_SILENCE_LIMIT_MS + 2_000,
+        since: 0,
+        lastHeardAt: 1_000,
+      })
+    ).toBe(true);
   });
 });

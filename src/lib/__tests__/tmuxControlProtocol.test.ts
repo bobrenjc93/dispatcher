@@ -156,6 +156,18 @@ describe("tmuxControlProtocol", () => {
     });
   });
 
+  it("reads what the server remembers the pane's program saying", () => {
+    const base = "@1\t%3\t0\t12\t80\t24\t1\t/tmp/project\t5\t9\t1\t123";
+    // smux, with a record; with none; and a server that does not know the
+    // variable at all, which expands it to nothing.
+    expect(parseTmuxPaneSnapshot(`${base}\tstate=working:app=claude-code`)?.programStatus).toBe(
+      "state=working:app=claude-code"
+    );
+    expect(parseTmuxPaneSnapshot(`${base}\tnone`)?.programStatus).toBe("none");
+    expect(parseTmuxPaneSnapshot(`${base}\t`)?.programStatus).toBeUndefined();
+    expect(parseTmuxPaneSnapshot(base)?.programStatus).toBeUndefined();
+  });
+
   it("selects the requested tmux window snapshot when tmux returns multiple rows", () => {
     expect(selectTmuxWindowSnapshot([
       "@1\tbash\t0\t-",
@@ -176,10 +188,10 @@ describe("tmuxControlProtocol", () => {
       'display-message -p -t @24 "#{window_id}\\t#{window_name}\\t#{window_active}\\t#{window_flags}\\t#{host}\\t#{socket_path}\\t#{session_id}\\t#{session_created}\\t#{version}\\t#{smux_version}"'
     );
     expect(buildTmuxPaneSnapshotCommand({ allWindows: true })).toBe(
-      'list-panes -s -F "#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}"'
+      'list-panes -s -F "#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}\\t#{pane_program_status}"'
     );
     expect(buildTmuxPaneSnapshotCommand({ targetWindowId: "@24" })).toBe(
-      'list-panes -t @24 -F "#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}"'
+      'list-panes -t @24 -F "#{window_id}\\t#{pane_id}\\t#{pane_left}\\t#{pane_top}\\t#{pane_width}\\t#{pane_height}\\t#{pane_active}\\t#{pane_current_path}\\t#{cursor_x}\\t#{cursor_y}\\t#{alternate_on}\\t#{history_size}\\t#{pane_program_status}"'
     );
     expect(buildTmuxPaneCursorCommand("%3")).toBe(
       'display-message -p -t %3 "#{cursor_x}\\t#{cursor_y}\\t#{history_size}\\t#{pane_height}"'

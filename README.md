@@ -10,6 +10,7 @@ A desktop terminal multiplexer built with Tauri, React, and xterm.js. Organize s
 - **Split panes** — horizontal and vertical splits with resizable dividers
 - **Per-tab notes** — keep notes attached to the tab you are actually working in
 - **Activity status dots** — green for active work, pulsing green for stale unseen work, brown for acknowledged stale work, gray for long-idle acknowledged work
+- **Agent-reported status** — Claude Code, Codex and pi say outright whether they are working, finished or blocked on a prompt (the OSC 7501 Program Status Protocol), and a tab running one follows what it says instead of guessing from how quiet it has gone. Local tabs need nothing; behind `tmux -CC` the server has to answer the agent's probe, which smux does and stock tmux does not (Codex reports without asking, so it works behind either)
 - **Fast local terminals** — PTY pooling keeps new local tabs feeling immediate
 - **Browser access on port 3003** — the running app also serves itself over HTTP; open it in a browser and you get the same session, mirrored live
 - **tmux `-CC` integration** — run `tmux -CC` locally or over SSH and map tmux windows to Dispatcher tabs and tmux panes to Dispatcher splits

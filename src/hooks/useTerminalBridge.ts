@@ -20,7 +20,16 @@ import { useUiStore } from "../stores/useUiStore";
 import { useColorSchemeStore } from "../stores/useColorSchemeStore";
 import { buildFontFamilyCSS } from "../components/common/FontSettings";
 import { findLayoutKeyForTerminal } from "../lib/layoutUtils";
-import { getTabStatusTerminalIds, type TerminalVisualTextSnapshot } from "../lib/terminalScreenshotHash";
+import {
+  getTabStatusTerminalIds,
+  getTabTerminalIds,
+  type TerminalVisualTextSnapshot,
+} from "../lib/terminalScreenshotHash";
+import {
+  buildProgramStatusProbeReply,
+  getProgramStatus,
+  noteProgramOutput,
+} from "../lib/programStatus";
 import { useLayoutStore } from "../stores/useLayoutStore";
 import { useTerminalStore } from "../stores/useTerminalStore";
 import { describeKeyboardEvent, describeTerminalData, pushKeyDebug } from "../lib/keyDebug";
@@ -33,7 +42,7 @@ import {
   LONG_PRESS_MS,
   type TerminalCell,
 } from "../lib/terminalTouchSelection";
-import { debugLog } from "../lib/debugLog";
+import { debugLog, debugLogError } from "../lib/debugLog";
 import {
   consumeTouchScrollLines,
   isDeliberateTap,
@@ -1133,15 +1142,51 @@ export function queueTerminalOutput(
   return batchedWrite(terminalId, data, options);
 }
 
+/**
+ * Whether the tab's own program has said it is not working.
+ *
+ * Typing into a tab, or a byte of output from it, turns its dot green at once
+ * rather than a sample later -- right for a tab judged by its activity, and
+ * wrong for one whose program reports itself (programStatus.ts). A finished
+ * agent repainting its frame, or its prompt being typed into, is not the
+ * agent back at work; it says when it is, and the dot waits for that.
+ */
+function tabProgramSaysNotWorking(
+  layouts: ReturnType<typeof useLayoutStore.getState>["layouts"],
+  tabRootTerminalId: string,
+  statusTerminalIds: readonly string[],
+  sessionIds: Set<string>
+): boolean {
+  let reports = false;
+  for (const terminalId of new Set([
+    ...getTabTerminalIds(layouts, tabRootTerminalId, sessionIds),
+    ...statusTerminalIds,
+  ])) {
+    const status = getProgramStatus(terminalId);
+    if (status === null) {
+      continue;
+    }
+    if (status.state === "working") {
+      return false;
+    }
+    reports = true;
+  }
+  return reports;
+}
+
 export function reflectImmediateTabActivity(terminalId: string) {
   const terminalStore = useTerminalStore.getState();
   const layouts = useLayoutStore.getState().layouts;
   const tabRootTerminalId = findLayoutKeyForTerminal(layouts, terminalId) ?? terminalId;
+  const sessionIds = new Set(Object.keys(terminalStore.sessions));
   const statusTerminalIds = getTabStatusTerminalIds(
     layouts,
     tabRootTerminalId,
-    new Set(Object.keys(terminalStore.sessions))
+    sessionIds
   );
+  if (tabProgramSaysNotWorking(layouts, tabRootTerminalId, statusTerminalIds, sessionIds)) {
+    return;
+  }
 
   for (const statusTerminalId of statusTerminalIds) {
     terminalStore.setDetectedActivity(statusTerminalId, true);
@@ -1155,11 +1200,15 @@ function reflectImmediateTabOutput(terminalId: string) {
   const terminalStore = useTerminalStore.getState();
   const layouts = useLayoutStore.getState().layouts;
   const tabRootTerminalId = findLayoutKeyForTerminal(layouts, terminalId) ?? terminalId;
+  const sessionIds = new Set(Object.keys(terminalStore.sessions));
   const statusTerminalIds = getTabStatusTerminalIds(
     layouts,
     tabRootTerminalId,
-    new Set(Object.keys(terminalStore.sessions))
+    sessionIds
   );
+  if (tabProgramSaysNotWorking(layouts, tabRootTerminalId, statusTerminalIds, sessionIds)) {
+    return;
+  }
 
   for (const statusTerminalId of statusTerminalIds) {
     terminalStore.setDetectedActivity(statusTerminalId, true);
@@ -2502,6 +2551,38 @@ export function ensureTerminalFrontend(terminalId: string) {
 }
 
 /**
+ * How long after a PTY's channel is attached its output may still be replay.
+ *
+ * The replay is sent before the attach call returns, but the two travel
+ * separately and nothing promises the order they land in.
+ */
+const REPLAY_SETTLE_MS = 300;
+
+/**
+ * Hear what a local shell's program says it is doing, and tell it that this
+ * terminal is listening.
+ *
+ * Claude Code and pi ask before they report -- `OSC 7501 ; ?`, then a
+ * device-attributes query -- and take the order of the two answers as the
+ * answer: device attributes first means the terminal did not understand the
+ * question. xterm answers device attributes when it parses the chunk, a frame
+ * from now, so the reply written here, before the chunk is even queued, is
+ * ahead of it.
+ *
+ * Not for a replay. A question an earlier page already answered is not being
+ * asked again, and an answer now would land in whatever is running as typing.
+ */
+function noteLocalProgramOutput(terminalId: string, data: string, live: boolean) {
+  const probes = noteProgramOutput(terminalId, data, { witnessed: live });
+  if (!live) {
+    return;
+  }
+  for (const terminator of probes) {
+    writeTerminal(terminalId, buildProgramStatusProbeReply(terminator)).catch(() => {});
+  }
+}
+
+/**
  * Attach the backend output channel for a terminal whose PTY is already
  * running, without waiting for its tab to be mounted.
  *
@@ -2538,13 +2619,44 @@ function ensureTerminalBackend(terminalId: string, cwd?: string) {
     createdPtys.add(terminalId);
 
     const channel = new Channel<TerminalOutputPayload>();
+    // When this page began hearing the PTY live. Until then what arrives is
+    // the backend replaying, to a page that has just reattached, output an
+    // earlier page already saw -- sent before `createPty` resolves.
+    let liveSince: number | null = null;
+    let droppedChunks = 0;
+    let droppedChunksLoggedAt = 0;
     channel.onmessage = (msg) => {
-      // Tauri channels live for the lifetime of the PTY. In dev, Vite can hot
-      // swap tmuxControl.ts without recreating this callback, so resolve the
-      // current router lazily instead of capturing a stale module function.
-      const nextData = getCurrentTmuxTransportOutputRouter()(msg.terminal_id, msg.data);
-      if (nextData) {
-        batchedWrite(msg.terminal_id, nextData);
+      // Nothing thrown in here may get out. A Tauri channel hands its messages
+      // over strictly in order and counts one off only once its handler has
+      // returned, so a handler that throws leaves it waiting for a message it
+      // has already been given, with every later one queued behind it for
+      // good. A single exception in a pane's output handling froze three tmux
+      // sessions that way, until each was reattached by hand. A dropped chunk
+      // is the lesser harm by a long way.
+      try {
+        // Tauri channels live for the lifetime of the PTY. In dev, Vite can hot
+        // swap tmuxControl.ts without recreating this callback, so resolve the
+        // current router lazily instead of capturing a stale module function.
+        const nextData = getCurrentTmuxTransportOutputRouter()(msg.terminal_id, msg.data);
+        if (nextData) {
+          noteLocalProgramOutput(
+            msg.terminal_id,
+            nextData,
+            liveSince !== null && Date.now() - liveSince >= REPLAY_SETTLE_MS
+          );
+          batchedWrite(msg.terminal_id, nextData);
+        }
+      } catch (error) {
+        droppedChunks += 1;
+        const now = Date.now();
+        if (now - droppedChunksLoggedAt >= 1_000) {
+          droppedChunksLoggedAt = now;
+          debugLogError(
+            "terminal.output",
+            `output handler threw; dropped ${droppedChunks} chunk(s) so far for ${msg.terminal_id}`,
+            error
+          );
+        }
       }
     };
 
@@ -2553,6 +2665,7 @@ function ensureTerminalBackend(terminalId: string, cwd?: string) {
 
     createPty(terminalId, channel, cwd, cols, rows)
       .then(() => {
+        liveSince = Date.now();
         warmPool(1).catch(() => {});
       })
       .catch((err) => {

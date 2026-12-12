@@ -1,3 +1,5 @@
+import type { ProgramState, ProgramStatusSummary } from "./programStatus";
+
 export interface TerminalScreenshotStatusInput {
   /** At least one terminal in the tab has ever produced user input or output. */
   hasDetectedActivity: boolean;
@@ -203,5 +205,167 @@ export function resolveTerminalScreenshotStatus(
     nextNeedsAttention,
     nextPossiblyDone,
     nextLongInactive,
+  };
+}
+
+/**
+ * What a tab's programs say about themselves, as one status.
+ *
+ * Present only for a tab whose program speaks the Program Status Protocol
+ * (programStatus.ts). Where it is, it is the tab's status: the dot stops being
+ * a guess from how quiet the tab has gone.
+ */
+export interface TabProgramStatus {
+  state: ProgramState;
+  /** With `blocked`: permission, question or auth. */
+  kind?: string;
+  app?: string;
+  message?: string;
+  /** When the tab entered this state. */
+  since: number;
+  /**
+   * When one of its programs last stopped to tell its user something --
+   * finished, failed, or blocked on them -- or 0 if none has while this run of
+   * the app was listening.
+   */
+  newsAt: number;
+}
+
+const RESTING_URGENCY: Record<ProgramState, number> = {
+  blocked: 4,
+  error: 3,
+  done: 2,
+  idle: 1,
+  working: 0,
+};
+
+function mostPressing(statuses: readonly ProgramStatusSummary[]): ProgramStatusSummary {
+  return statuses.reduce((chosen, status) =>
+    RESTING_URGENCY[status.state] > RESTING_URGENCY[chosen.state]
+    || (RESTING_URGENCY[status.state] === RESTING_URGENCY[chosen.state] && status.since > chosen.since)
+      ? status
+      : chosen
+  );
+}
+
+/**
+ * One status for a tab from the programs in its panes.
+ *
+ * Something its user has not seen outranks something still working: in a
+ * split tab where one agent has finished and another is busy, the finished
+ * one is what the dot is for. Once that has been looked at, the tab is as
+ * busy as its busiest pane.
+ */
+export function resolveTabProgramStatus(args: {
+  statuses: readonly ProgramStatusSummary[];
+  acknowledgedTime: number;
+}): TabProgramStatus | null {
+  if (args.statuses.length === 0) {
+    return null;
+  }
+  const resting = args.statuses.filter((status) => status.state !== "working");
+  const unseen = resting.filter((status) => status.newsAt > args.acknowledgedTime);
+  if (unseen.length > 0) {
+    return {
+      ...mostPressing(unseen),
+      newsAt: Math.max(...unseen.map((status) => status.newsAt)),
+    };
+  }
+  const working = args.statuses.filter((status) => status.state === "working");
+  if (working.length > 0) {
+    return { ...mostPressing(working), newsAt: 0 };
+  }
+  return {
+    ...mostPressing(resting),
+    newsAt: Math.max(...resting.map((status) => status.newsAt)),
+  };
+}
+
+/**
+ * How long a program may claim to be working without the tab producing a
+ * single byte before the claim is set aside.
+ *
+ * A program that is killed never gets to say it stopped, and its last word
+ * would keep the tab green for good. Every agent that reports itself also
+ * animates while it works -- a spinner, a timer -- so minutes of total
+ * silence under a "working" report means the report has outlived its
+ * program. Past this the tab goes back to being judged by its silence, which
+ * will have it ask for its user: something did go wrong.
+ */
+export const PROGRAM_WORKING_SILENCE_LIMIT_MS = 5 * 60_000;
+
+export function hasWorkingReportGoneSilent(args: {
+  now: number;
+  /** When the tab entered `working`. */
+  since: number;
+  /** When the tab last produced anything at all. */
+  lastHeardAt: number;
+}): boolean {
+  return args.now - Math.max(args.since, args.lastHeardAt) > PROGRAM_WORKING_SILENCE_LIMIT_MS;
+}
+
+/**
+ * Put what the tab's programs say in place of what its silence suggests.
+ *
+ * The state machine below judges a tab by when it last changed and how long
+ * ago that was. A program that reports itself answers the question directly,
+ * so its answer is expressed here in the same terms and the machine is left
+ * alone:
+ *
+ *   working  -- changed this instant, so never stale: green however quiet a
+ *               long tool call or a long think makes the tab.
+ *   done, blocked, error
+ *            -- stopped at the moment it said so, with no waiting period.
+ *               Unseen, that is "needs attention" at once rather than a
+ *               threshold later; seen, it is brown at once.
+ *   idle     -- at rest with nothing to announce: brown, and never a reason
+ *               to ask for anyone. An earlier `done` nobody has looked at
+ *               still stands -- going idle afterwards does not withdraw it.
+ *
+ * Output and keystrokes stop counting either way. A finished agent repainting
+ * its frame is not back at work, and a prompt being typed into is not
+ * progress; the program says when it starts again.
+ */
+export function applyProgramStatus(
+  input: TerminalScreenshotStatusInput,
+  program: TabProgramStatus | null
+): TerminalScreenshotStatusInput {
+  if (program === null) {
+    return input;
+  }
+  if (program.state === "working") {
+    return {
+      ...input,
+      hasDetectedActivity: true,
+      changed: true,
+      ignoreVisualChange: false,
+      effectiveChangedAt: input.now,
+      lastLivenessAt: input.now,
+    };
+  }
+
+  const hasNews = program.newsAt > 0;
+  const restedAt = hasNews ? program.newsAt : program.since;
+  const isUnseenNews = hasNews && !input.isWatched && input.acknowledgedTime < restedAt;
+  return {
+    ...input,
+    hasDetectedActivity: true,
+    changed: false,
+    ignoreVisualChange: false,
+    effectiveChangedAt: restedAt,
+    // Nothing to announce counts as already seen.
+    acknowledgedTime: hasNews
+      ? input.acknowledgedTime
+      : Math.max(input.acknowledgedTime, restedAt),
+    lastLivenessAt: 0,
+    inactivityMs: 0,
+    // The program said so; this is not the user's own keystroke echoing.
+    hasOutputSinceUserInput: true,
+    // "Stay brown until something changes" guards a guess against flapping.
+    // News the user has not seen is not a guess, and a turn can start and
+    // finish between two looks at the tab -- which would otherwise leave it
+    // brown from the turn before.
+    wasPossiblyDone: isUnseenNews ? false : input.wasPossiblyDone,
+    wasLongInactive: isUnseenNews ? false : input.wasLongInactive,
   };
 }
