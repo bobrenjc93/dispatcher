@@ -4,6 +4,10 @@ import { isPrimaryClient } from "../lib/replication";
 import { normalizeRestoredTmuxState } from "../lib/restoredTmuxState";
 import { listLiveTerminals } from "../lib/tauriCommands";
 import { resumeLiveControlSessions } from "../lib/tmuxControl";
+import {
+  reconnectSavedTmuxConnections,
+  recordReconnectCommandsForLiveConnections,
+} from "../lib/tmuxReconnect";
 import { useLayoutStore } from "../stores/useLayoutStore";
 import { useProjectStore } from "../stores/useProjectStore";
 import { useTerminalStore } from "../stores/useTerminalStore";
@@ -85,6 +89,18 @@ export function useStartupStoreNormalization(appStateReady: boolean) {
       }
 
       resumeLiveControlSessions(liveTerminalIds ?? new Set());
+
+      // Whatever did not survive is reconnected. After a restart of the
+      // machine that is every tmux tab there is: the tabs were saved, the
+      // connections were processes and are gone. Only when the backend said
+      // what is alive -- a tab that merely could not be asked about still has
+      // its connection, and making a second one would push the first out.
+      if (liveTerminalIds !== undefined) {
+        reconnectSavedTmuxConnections("startup");
+        // And what did survive has the way back to it recorded now, while
+        // the process that made the connection is there to be read.
+        recordReconnectCommandsForLiveConnections(liveTerminalIds);
+      }
     })();
 
     return () => {

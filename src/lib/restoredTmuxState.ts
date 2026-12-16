@@ -176,6 +176,7 @@ function clearRestoreMarker(session: TerminalSession): TerminalSession {
     tmuxConnectionKey: undefined,
     tmuxWindowId: undefined,
     tmuxPaneId: undefined,
+    tmuxReconnectCommand: undefined,
   };
 }
 

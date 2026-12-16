@@ -105,6 +105,20 @@ describe("tmuxControlProtocol", () => {
     expect(parseTmuxWindowSnapshot("@1\tshell\t1\t*")?.colourQueryAnswers).toBeUndefined();
   });
 
+  it("reads which program the server is, since each is attached to differently", () => {
+    expect(parseTmuxWindowSnapshot(
+      "@1\tshell\t1\t*\tremote-host\t/tmp/smux-1081/default\t$0\t1788974979\t3.2a\t0.3.5"
+    )?.multiplexer).toBe("smux");
+    // An smux from before it named itself is known by its socket.
+    expect(parseTmuxWindowSnapshot(
+      "@1\tshell\t1\t*\tremote-host\t/tmp/smux-1081/default\t$0\t1788974979\t3.2a\t"
+    )?.multiplexer).toBe("smux");
+    expect(parseTmuxWindowSnapshot(
+      "@1\tshell\t1\t*\tremote-host\t/tmp/tmux-501/default\t$2\t1786482454\t3.6a\t"
+    )?.multiplexer).toBe("tmux");
+    expect(parseTmuxWindowSnapshot("@1\tshell\t1\t*")?.multiplexer).toBeUndefined();
+  });
+
   it("parses a durable tmux connection identity for restored-tab matching", () => {
     expect(parseTmuxWindowSnapshot(
       "@1\tshell\t1\t*\tremote-host\t/tmp/tmux-501/default\t$2\t1786482454"

@@ -239,6 +239,34 @@ pub async fn get_terminal_debug_info(
     .await
 }
 
+/// The command line of whatever is in the foreground of a terminal, one
+/// argument at a time.
+///
+/// For a terminal carrying `tmux -CC` that is the `ssh` or `et` the user
+/// started it with, which is what has to be run again to get the connection
+/// back after the machine restarts. `None` when nothing can be read -- the
+/// terminal has no foreground process, or it has already gone.
+///
+/// Which process that is comes from wherever the terminal lives, daemon or
+/// not; its arguments are read here, since any process of this user can be
+/// asked from any other.
+#[tauri::command]
+pub async fn get_terminal_foreground_argv(
+    app_handle: AppHandle,
+    terminal_id: String,
+) -> Result<Option<Vec<String>>, PtyError> {
+    off_main_thread(move || {
+        let info = match &*app_handle.state::<crate::daemon_client::TerminalBackend>() {
+            crate::daemon_client::TerminalBackend::Daemon(client) => client.get_terminal_debug_info(&terminal_id),
+            crate::daemon_client::TerminalBackend::InProcess => {
+                app_handle.state::<PtyManager>().get_terminal_debug_info(&terminal_id)
+            }
+        }?;
+        Ok(info.foreground_pgid.and_then(crate::process_argv::process_argv))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn warm_pool(app_handle: AppHandle, count: usize) -> Result<(), PtyError> {
     off_main_thread(move || {

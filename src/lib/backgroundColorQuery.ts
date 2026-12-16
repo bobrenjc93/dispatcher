@@ -68,6 +68,14 @@ export interface ColourQueryAnswers {
 const SMUX_SOCKET_PATH = /\/smux-\d+\//;
 
 /**
+ * Whether the server is smux rather than tmux: it says so from v0.3.4, and
+ * before that is known by where it keeps its socket.
+ */
+export function isSmuxServer(server: { smuxVersion: string; socketPath: string }): boolean {
+  return Boolean(server.smuxVersion) || SMUX_SOCKET_PATH.test(server.socketPath);
+}
+
+/**
  * Whether the server answers OSC 10 and 11 itself, from what it says it is.
  *
  * A server that answers does it instantly, straight back into the pane, and

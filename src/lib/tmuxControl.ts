@@ -54,6 +54,11 @@ import {
   setTerminalSnapshotSource,
 } from "./replication";
 import { noteControlModeStarted } from "./tmuxAttachWatchdog";
+import {
+  isUnattendedTmuxReconnectTransport,
+  noteTmuxControlSessionHydrated,
+  reconnectCommandForConnection,
+} from "./tmuxReconnect";
 import { carryOverTabSettings } from "./tabSettingsCarryOver";
 import {
   buildControlStreamStalledNotice,
@@ -2546,12 +2551,18 @@ function upsertWindowProjection(
   // saved by an earlier run.
   pruneDuplicateWindowProjections(windowState, snapshot.connectionKey);
 
+  // A tab opened on a connection that is already up is saved with the same
+  // way back as the connection's other tabs. Only ever added here: a listing
+  // that comes before the way back has been worked out must not wipe one the
+  // tab was saved with.
+  const reconnectCommand = reconnectCommandForConnection(snapshot.connectionKey);
   useTerminalStore.getState().patchSession(windowState.terminalId, {
     title: snapshot.title,
     backendKind: "tmux-window",
     tmuxControlSessionId: session.id,
     tmuxConnectionKey: snapshot.connectionKey,
     tmuxWindowId: snapshot.windowId,
+    ...(reconnectCommand ? { tmuxReconnectCommand: reconnectCommand } : {}),
   });
 
   useProjectStore.getState().patchNode(windowState.nodeId, {
@@ -5580,10 +5591,32 @@ async function hydrateControlSession(session: TmuxControlSession) {
       ? (panesByWindowId.get(activeWindow.windowId) ?? []).find((pane) => pane.isActive)
         ?? (panesByWindowId.get(activeWindow.windowId) ?? [])[0]
       : null;
+    // A connection Dispatcher remade by itself leaves the user on the tab they
+    // are on. tmux's current window is the one from before the connection
+    // was lost; the tab being looked at now is the newer fact, so tmux is
+    // told about it instead of the screen being moved to match tmux.
+    const reconnectedUnattended = isUnattendedTmuxReconnectTransport(session.transportTerminalId);
     if (activeWindow && activePane) {
       setFocusedTmuxPane(session, activeWindow.windowId, activePane.paneId, {
-        allowWindowSwitch: true,
+        allowWindowSwitch: !reconnectedUnattended,
       });
+    }
+    if (reconnectedUnattended) {
+      const lookedAtTerminalId = useTerminalStore.getState().activeTerminalId;
+      const lookedAt = lookedAtTerminalId ? getTerminalSession(lookedAtTerminalId) : null;
+      if (
+        lookedAtTerminalId
+        && lookedAt?.tmuxControlSessionId === session.id
+        && lookedAt.tmuxWindowId !== activeWindow?.windowId
+      ) {
+        // What a click on the tab does: the saved tab was a single empty
+        // terminal, and the pane that has just taken its place is the one
+        // to type into.
+        const paneTerminalId = resolvePreferredTerminalFocus(lookedAtTerminalId);
+        useTerminalStore.getState().setActiveTerminal(paneTerminalId);
+        focusTerminalInstance(paneTerminalId);
+        handleTmuxTerminalFocus(paneTerminalId);
+      }
     }
     queueHydratedInitialPaneCaptures(
       session,
@@ -5602,6 +5635,15 @@ async function hydrateControlSession(session: TmuxControlSession) {
       panes: paneSnapshots.length,
       activeWindowId: activeWindow?.windowId ?? null,
       activePaneId: activePane?.paneId ?? null,
+    });
+
+    // Last, once the tabs are in place: it is now known which server this
+    // transport reached, which is what a reconnection was waiting to hear and
+    // what the way back to it is recorded against.
+    noteTmuxControlSessionHydrated({
+      transportTerminalId: session.transportTerminalId,
+      connectionKey: rawWindowSnapshots.find((snapshot) => snapshot.connectionKey)?.connectionKey,
+      multiplexer: rawWindowSnapshots.find((snapshot) => snapshot.multiplexer)?.multiplexer ?? "tmux",
     });
   })().catch((error) => {
     debugLogError("tmux.session", "hydrate failed", error);

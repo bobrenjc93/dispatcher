@@ -15,7 +15,7 @@ A desktop terminal multiplexer built with Tauri, React, and xterm.js. Organize s
 - **Browser access on port 3003** — the running app also serves itself over HTTP; open it in a browser and you get the same session, mirrored live
 - **tmux `-CC` integration** — run `tmux -CC` locally or over SSH and map tmux windows to Dispatcher tabs and tmux panes to Dispatcher splits
 - **tmux-aware shortcuts** — `Cmd+T`, split, close, focus, and rename route to tmux when the active tab is backed by a live control-mode session
-- **Restart-safe tmux placeholders** — if Dispatcher restarts, saved tmux tabs keep their titles and notes and come back with reconnect instructions instead of disappearing
+- **tmux tabs that come back after a restart** — restart the machine and reopen Dispatcher, and every saved tmux tab reconnects to its server by itself: Dispatcher remembers the `ssh` or `et` command each connection was made with and runs it again with an attach on the end
 - **Built-in diagnostics** — startup, crash, renderer, and tmux events are written to a rotating persistent log (`~/Library/Logs/com.dispatcher.desktop/dispatcher-debug.log` on macOS)
 - **Cross-platform** — macOS (Apple Silicon + Intel), Linux, and Windows
 
@@ -317,13 +317,43 @@ You can do that locally or after `ssh`-ing into another machine. Once tmux enter
 - `Cmd+T` creates a tmux window instead of a local tab
 - split and close actions target tmux instead of the local PTY layer
 
-If Dispatcher restarts while a tmux-backed workspace is open, those tabs come back as disconnected placeholders. Open a normal terminal with `Cmd+T`, re-ssh if needed, then run:
+### After a restart
 
-```bash
-tmux -CC a
-```
+A tmux tab's program, screen and scrollback live in the tmux server and are
+untouched by anything that happens to the machine Dispatcher runs on. What a
+restart of that machine ends is the connection — the `ssh` or `et` that carried
+`tmux -CC`. The tabs are saved, and Dispatcher makes the connection again:
 
-Dispatcher will reconnect and hydrate the saved tmux tabs in place.
+- While a connection is up, Dispatcher reads the command line of the program
+  carrying it — host, port, jump host and every other option as typed — and
+  saves a reconnect command on each of the connection's tabs. It is that
+  command line with an attach to the same session on the end: for a connection
+  made with `et devbox:8080`, `et devbox:8080 -c 'smux -CC a'`. Through `ssh`
+  the attach is run from a login shell, with `-t` added if it was not there.
+  `x2ssh` is understood as well: the attach goes among the arguments it passes
+  on to `et` or `ssh`, so `x2ssh -et devbox` becomes
+  `x2ssh -et devbox -c 'smux -CC a'`.
+- When Dispatcher starts and finds saved tmux tabs with no connection, it runs
+  each server's command in a shell tab of its own, out of sight. When the
+  attach comes up, the saved tabs fill back in where they were, with their
+  titles, notes and settings, and you stay on the tab you were on.
+- A failed attempt is retried — after 2 s, 4 s, 8 s, 15 s, 30 s, then every
+  minute — for ten minutes, and again whenever the network comes back. If the
+  server says the session is not there any more, it stops at once and says so.
+
+Each saved tab shows where this stands: the command, the attempt, and the end
+of what a failed attempt printed. **Show connection** brings the hidden tab to
+the front for a password or second-factor prompt; from then on it is an
+ordinary tab and Dispatcher types nothing more into it. **Reconnect** starts
+over. A tab whose connection ends while Dispatcher is running is not
+reconnected by itself, but has the same **Reconnect** button.
+
+The command is typed into your login shell, so it lands in the shell's history
+unless the shell ignores lines that start with a space.
+
+Tabs saved before a reconnect command could be recorded, or reached in a way
+that leaves no command line to read, come back as before: open a terminal with
+`Cmd+T`, reach the machine, and run `tmux -CC a`. The saved tabs fill in.
 
 ## Session recordings
 
@@ -376,8 +406,8 @@ On reload the UI asks the backend which terminals are still running. Those are
 reattached and replayed the output they missed; tmux tabs backed by a live
 transport keep their windows and panes instead of collapsing into
 placeholders, and the control session is resumed by nudging the live transport
-until tmux answers. Terminals that really are gone still become the
-restart-safe placeholders they always did.
+until tmux answers. A tmux tab whose connection really is gone is reconnected
+(see [After a restart](#after-a-restart)).
 
 ### The terminal daemon
 

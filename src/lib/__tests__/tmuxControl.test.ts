@@ -4,6 +4,7 @@ import { getProgramStatus, resetProgramStatusForTests } from "../programStatus";
 const {
   focusTerminalInstanceMock,
   getTerminalCellSizeMock,
+  getTerminalForegroundArgvMock,
   getTerminalViewportSizeMock,
   ensureTerminalOutputChannelMock,
   queueTerminalOutputMock,
@@ -12,6 +13,7 @@ const {
 } = vi.hoisted(() => ({
   ensureTerminalOutputChannelMock: vi.fn(),
   focusTerminalInstanceMock: vi.fn(),
+  getTerminalForegroundArgvMock: vi.fn(async (_terminalId: string): Promise<string[] | null> => null),
   getTerminalCellSizeMock: vi.fn(() => ({ width: 8, height: 16 })),
   getTerminalViewportSizeMock: vi.fn(() => ({ width: 640, height: 384 })),
   queueTerminalOutputMock: vi.fn(),
@@ -22,6 +24,8 @@ const {
 vi.mock("../tauriCommands", () => ({
   appendDebugLog: vi.fn(async () => {}),
   closeTerminal: vi.fn(async () => {}),
+  describeCommandError: (error: unknown) => String(error),
+  getTerminalForegroundArgv: getTerminalForegroundArgvMock,
   writeTerminal: writeTerminalMock,
 }));
 
@@ -33,6 +37,7 @@ vi.mock("../../hooks/useTerminalBridge", () => ({
   getTerminalCellSize: getTerminalCellSizeMock,
   getTerminalViewportSize: getTerminalViewportSizeMock,
   queueTerminalOutput: queueTerminalOutputMock,
+  readTerminalScrollbackText: vi.fn(() => ""),
   syncTerminalFrontendSize: syncTerminalFrontendSizeMock,
 }));
 
@@ -40,7 +45,7 @@ import type { TerminalSession } from "../../types/terminal";
 import { useLayoutStore } from "../../stores/useLayoutStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useTerminalStore } from "../../stores/useTerminalStore";
-import { findTerminalIds } from "../layoutUtils";
+import { createLeaf, findTerminalIds } from "../layoutUtils";
 import { getActivityHistory } from "../activityHistory";
 import { CLOSED_TAB_TTL_MS, closedTabId, listClosedTabs } from "../closedTabs";
 import { TMUX_CONTROL_STALL_MS, TMUX_OWED_REPLY_WINDOW_MS } from "../tmuxControlStall";
@@ -57,6 +62,12 @@ import {
   clearStatusResizeSuppressionsForTests,
   getActiveStatusResizeSuppression,
 } from "../statusResizeSuppression";
+import {
+  reconnectSavedTmuxConnections,
+  resetTmuxReconnectForTests,
+  useTmuxReconnectStore,
+} from "../tmuxReconnect";
+import { buildReconnectShellLine } from "../tmuxReconnectCommand";
 import {
   beginTmuxPaneResizeByTerminal,
   clearTmuxTerminal,
@@ -569,13 +580,17 @@ describe("tmuxControl", () => {
     queueTerminalOutputMock.mockReturnValue(true);
     syncTerminalFrontendSizeMock.mockReset();
     ensureTerminalOutputChannelMock.mockReset();
+    getTerminalForegroundArgvMock.mockReset();
+    getTerminalForegroundArgvMock.mockResolvedValue(null);
     clearStatusResizeSuppressionsForTests();
     resetTmuxRuntime();
+    resetTmuxReconnectForTests();
     // Closed tabs are remembered in localStorage, so they outlive a test.
     window.localStorage.clear();
   });
 
   afterEach(() => {
+    resetTmuxReconnectForTests();
     vi.useRealTimers();
     clearStatusResizeSuppressionsForTests();
     resetTmuxRuntime();
@@ -4916,6 +4931,208 @@ describe("tmuxControl", () => {
     expect(windowTabs[0][0]).toBe(windowTerminalId);
     // And it is the new client driving it.
     expect(windowTabs[0][1].tmuxControlSessionId).toBe(second);
+  });
+
+  describe("saved tabs with no connection when the app starts", () => {
+    const identity = "gpu-dev\t/tmp/smux-1081/default\t$0\t1788974979";
+    const connectionKey = JSON.stringify(["gpu-dev", "/tmp/smux-1081/default", "$0", "1788974979"]);
+    const command = "et gpu-dev:8080 -c 'smux -CC a'";
+
+    /**
+     * The workspace as it is after the machine restarts: two tabs of one
+     * server, saved with the way back to it, and nothing behind them. The
+     * user was on the second.
+     */
+    function seedSavedTabs() {
+      useProjectStore.setState({
+        projects: {
+          project: { id: "project", name: "Project", cwd: "/tmp", rootGroupId: "root", expanded: true },
+        },
+        projectOrder: ["project"],
+        activeProjectId: "project",
+        nodes: {
+          root: { id: "root", type: "group", name: "Project", parentId: null, children: ["node-one", "node-two"] },
+          "node-one": { id: "node-one", type: "terminal", name: "one", terminalId: "saved-one", parentId: "root" },
+          "node-two": { id: "node-two", type: "terminal", name: "two", terminalId: "saved-two", parentId: "root" },
+        },
+      });
+      useTerminalStore.setState({
+        sessions: {
+          "saved-one": makeTerminalSession("saved-one", {
+            title: "one",
+            notes: "what one is for",
+            backendKind: "tmux-window",
+            tmuxWindowId: "@1",
+            tmuxConnectionKey: connectionKey,
+            tmuxReconnectCommand: command,
+          }),
+          "saved-two": makeTerminalSession("saved-two", {
+            title: "two",
+            backendKind: "tmux-window",
+            tmuxWindowId: "@2",
+            tmuxConnectionKey: connectionKey,
+            tmuxReconnectCommand: command,
+          }),
+        },
+        activeTerminalId: "saved-two",
+      });
+      useLayoutStore.setState({
+        layouts: {
+          "saved-one": createLeaf("saved-one"),
+          "saved-two": createLeaf("saved-two"),
+        },
+      });
+    }
+
+    function reconnectTabId(): string {
+      const tab = Object.values(useTerminalStore.getState().sessions).find(
+        (session) => session.isTmuxReconnectTab
+      );
+      expect(tab).toBeDefined();
+      return tab!.id;
+    }
+
+    /** The server answers the attach: control mode, then its windows and panes. */
+    async function serverAttaches(transportTerminalId: string) {
+      routeTmuxTransportOutput(transportTerminalId, TMUX_CONTROL_START);
+      await vi.runOnlyPendingTimersAsync();
+      await vi.runOnlyPendingTimersAsync();
+      routeTmuxTransportOutput(
+        transportTerminalId,
+        [
+          "%begin 1 0",
+          // The server's own current window is the first; the user is on the second.
+          `@1\tone\t1\t*\t${identity}\t3.2a\t0.3.5`,
+          `@2\ttwo\t0\t-\t${identity}\t3.2a\t0.3.5`,
+          "%end 1 0",
+          "%begin 2 0",
+          "@1\t%1\t0\t0\t80\t24\t1\t/home/dev/one\t4\t7\t0",
+          "@2\t%2\t0\t0\t80\t24\t1\t/home/dev/two\t1\t2\t0",
+          "%end 2 0",
+          "",
+        ].join("\n")
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    it("reconnects them by itself and leaves the user on the tab they were on", async () => {
+      seedSavedTabs();
+
+      expect(reconnectSavedTmuxConnections("startup")).toBe(1);
+      await vi.advanceTimersByTimeAsync(100);
+
+      // The command is typed into a shell of its own that is not in the sidebar.
+      const transport = reconnectTabId();
+      expect(writeTerminalMock).toHaveBeenCalledWith(transport, buildReconnectShellLine(command));
+      expect(getSidebarTerminalIds()).toEqual(["saved-one", "saved-two"]);
+      expect(useTmuxReconnectStore.getState().byConnection[connectionKey]).toMatchObject({
+        phase: "connecting",
+        host: "gpu-dev",
+      });
+      writeTerminalMock.mockClear();
+
+      getTerminalForegroundArgvMock.mockResolvedValue(["et", "gpu-dev:8080", "-c", "smux -CC a"]);
+      await serverAttaches(transport);
+
+      // The saved tabs are the tabs again -- the same ones, with what was
+      // written on them -- and no second copy of either was made.
+      const sessions = useTerminalStore.getState().sessions;
+      expect(sessions["saved-one"]).toMatchObject({
+        tmuxControlSessionId: transport,
+        notes: "what one is for",
+        tmuxReconnectCommand: command,
+      });
+      expect(sessions["saved-two"]).toMatchObject({ tmuxControlSessionId: transport });
+      expect(
+        Object.values(sessions).filter((session) => session.backendKind === "tmux-window")
+      ).toHaveLength(2);
+      expect(getSidebarTerminalIds()).toEqual(["saved-one", "saved-two"]);
+
+      // The shell that carried the command is the connection now: kept, out
+      // of the sidebar, and no longer something to clear away at next start.
+      expect(sessions[transport]).toMatchObject({ backendKind: "tmux-transport" });
+      expect(sessions[transport].isTmuxReconnectTab).toBeUndefined();
+      expect(useTmuxReconnectStore.getState().byConnection).toEqual({});
+
+      // The user is still on "two", and tmux has been told so, rather than
+      // the screen being moved to the window tmux remembered.
+      const activeTerminalId = useTerminalStore.getState().activeTerminalId!;
+      expect(findTerminalIds(useLayoutStore.getState().layouts["saved-two"])).toContain(activeTerminalId);
+      expect(getWrittenTmuxCommands()).toContain("select-window -t @2\n");
+    });
+
+    it("follows tmux to its current window when the user attached by hand", async () => {
+      // The same attach, typed by the user in a tab they are looking at: that
+      // tab turns into the connection, so there is nowhere to leave them.
+      seedSavedTabs();
+      const transport = "typed-by-hand";
+      useTerminalStore.setState((state) => ({
+        sessions: { ...state.sessions, [transport]: makeTerminalSession(transport) },
+        activeTerminalId: transport,
+      }));
+      useProjectStore.setState((state) => ({
+        nodes: {
+          ...state.nodes,
+          root: { ...state.nodes.root, children: ["node-one", "node-two", "node-hand"] },
+          "node-hand": { id: "node-hand", type: "terminal", name: "Shell", terminalId: transport, parentId: "root" },
+        },
+      }));
+      useLayoutStore.setState((state) => ({
+        layouts: { ...state.layouts, [transport]: createLeaf(transport) },
+      }));
+
+      await serverAttaches(transport);
+
+      const activeTerminalId = useTerminalStore.getState().activeTerminalId!;
+      expect(findTerminalIds(useLayoutStore.getState().layouts["saved-one"])).toContain(activeTerminalId);
+      expect(getWrittenTmuxCommands()).not.toContain("select-window -t @2\n");
+    });
+
+    it("saves the way back on a tab opened after the connection came up", async () => {
+      const transportTerminalId = "transport-records-way-back";
+      seedTransportTerminal(transportTerminalId);
+      getTerminalForegroundArgvMock.mockResolvedValue(["et", "-x", "gpu-dev:8080"]);
+
+      await serverAttaches(transportTerminalId);
+
+      const expected = "et -x gpu-dev:8080 -c 'smux -CC a'";
+      expect(getTerminalForegroundArgvMock).toHaveBeenCalledWith(transportTerminalId);
+      const windowTabs = () =>
+        Object.values(useTerminalStore.getState().sessions).filter(
+          (session) => session.backendKind === "tmux-window"
+        );
+      expect(windowTabs().map((session) => session.tmuxReconnectCommand)).toEqual([expected, expected]);
+
+      // A third window appears on the server.
+      routeTmuxTransportOutput(transportTerminalId, "%window-add @3\n");
+      await vi.runOnlyPendingTimersAsync();
+      const written = getWrittenTmuxCommands();
+      const windowQuery = written.findIndex((line) => line.includes("-t @3") && line.includes("#{window_id}"));
+      const paneQuery = written.findIndex((line) => line.startsWith("list-panes -t @3"));
+      expect(windowQuery).toBeGreaterThanOrEqual(0);
+      expect(paneQuery).toBeGreaterThanOrEqual(0);
+      // Answered in the order they were asked: tmux numbers its replies from
+      // one, and these follow the two the attach asked.
+      const replies: Record<number, string[]> = {
+        [windowQuery]: [`@3\tthree\t0\t-\t${identity}\t3.2a\t0.3.5`],
+        [paneQuery]: ["@3\t%3\t0\t0\t80\t24\t1\t/home/dev/three\t0\t0\t0"],
+      };
+      for (let index = 2; index < written.length; index += 1) {
+        const commandId = index + 1;
+        routeTmuxTransportOutput(
+          transportTerminalId,
+          [`%begin ${commandId} 0`, ...(replies[index] ?? [""]), `%end ${commandId} 0`, ""].join("\n")
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      }
+
+      expect(windowTabs()).toHaveLength(3);
+      expect(windowTabs().map((session) => session.tmuxReconnectCommand)).toEqual([
+        expected,
+        expected,
+        expected,
+      ]);
+    });
   });
 
   it("clears a duplicate tab left in the store by an earlier run", async () => {

@@ -984,6 +984,41 @@ body.sidebar-resizing .terminal-pane {
   font-size: var(--text-base);
 }
 
+/* A reconnect command can be much longer than `tmux -CC a`: a host, a port,
+   and an attach quoted inside it. */
+.tmux-placeholder-command-wrap {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* The end of what a failed attempt printed, as the terminal showed it. */
+.tmux-placeholder-output {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 9.5em;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--bg-primary) 82%, black 18%);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.tmux-placeholder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .tmux-placeholder-copy kbd {
   display: inline-flex;
   align-items: center;

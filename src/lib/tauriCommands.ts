@@ -157,6 +157,17 @@ export async function getTerminalDebugInfo(terminalId: string): Promise<Terminal
 }
 
 /**
+ * The command line of the program in the foreground of a terminal, one
+ * argument each, or null when there is none to read.
+ *
+ * For a terminal carrying `tmux -CC` this is the `ssh` or `et` it was reached
+ * with, which is what has to be run again to get the connection back.
+ */
+export async function getTerminalForegroundArgv(terminalId: string): Promise<string[] | null> {
+  return await invoke("get_terminal_foreground_argv", { terminalId });
+}
+
+/**
  * Bounce the dock once more, replacing any bounce in progress.
  *
  * Not `requestUserAttention`: Tauri's cancel is a no-op, so a pending request

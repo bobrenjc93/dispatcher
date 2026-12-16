@@ -218,6 +218,68 @@ describe("restoredTmuxState", () => {
     expect(result.activeProjectId).toBe("p1");
   });
 
+  it("keeps the way back on a tab whose connection did not survive", () => {
+    // After the machine restarts nothing is running, and the command saved on
+    // the tab is the only record of how its server was reached.
+    const session = (id: string, patch: Record<string, unknown>) => ({
+      id,
+      title: id,
+      notes: "",
+      hasDetectedActivity: false,
+      lastUserInputAt: 0,
+      lastOutputAt: 0,
+      isNeedsAttention: false,
+      isPossiblyDone: false,
+      isLongInactive: false,
+      isRecentlyFocused: false,
+      backendKind: "local" as const,
+      ...patch,
+    });
+    const result = normalizeRestoredTmuxState({
+      liveTerminalIds: new Set<string>(),
+      sessions: {
+        transport: session("transport", {
+          backendKind: "tmux-transport",
+          tmuxControlSessionId: "transport",
+        }),
+        window: session("window", {
+          backendKind: "tmux-window",
+          restoredFromBackendKind: "tmux-window",
+          tmuxControlSessionId: "transport",
+          tmuxConnectionKey: "devbox-key",
+          tmuxWindowId: "@1",
+          tmuxReconnectCommand: "et devbox:8080 -c 'smux -CC a'",
+        }),
+      },
+      activeTerminalId: "window",
+      projects: { p1: { id: "p1", name: "P", cwd: "", rootGroupId: "root", expanded: true } },
+      nodes: {
+        root: { id: "root", type: "group", name: "Root", parentId: null, children: ["transport-node", "window-node"] },
+        "transport-node": {
+          id: "transport-node",
+          type: "terminal",
+          name: "Shell",
+          terminalId: "transport",
+          parentId: "root",
+          hidden: true,
+        },
+        "window-node": { id: "window-node", type: "terminal", name: "window", terminalId: "window", parentId: "root" },
+      },
+      activeProjectId: "p1",
+      projectOrder: ["p1"],
+      layouts: { transport: leaf("transport"), window: leaf("window") },
+    });
+
+    expect(result.sessions.transport).toBeUndefined();
+    expect(result.sessions.window).toMatchObject({
+      backendKind: "tmux-window",
+      tmuxConnectionKey: "devbox-key",
+      tmuxWindowId: "@1",
+      tmuxReconnectCommand: "et devbox:8080 -c 'smux -CC a'",
+    });
+    expect(result.sessions.window.tmuxControlSessionId).toBeUndefined();
+  });
+
   it("drops orphan restored tabs and falls back to the first visible project terminal", () => {
     const result = normalizeRestoredTmuxState({
       sessions: {

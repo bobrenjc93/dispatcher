@@ -4,6 +4,7 @@ import { useTerminalStore } from "../../stores/useTerminalStore";
 import { useUiStore } from "../../stores/useUiStore";
 import { DetailPanel } from "../Terminal/DetailPanel";
 import { SplitContainer } from "./SplitContainer";
+import { TmuxReconnectCard } from "./TmuxReconnectCard";
 import { useResizeObserver } from "../../hooks/useResizeObserver";
 import {
   beginTmuxPaneResizeByTerminal,
@@ -213,18 +214,7 @@ export function ProjectView({ layoutId, onSplitPane, onClosePane }: ProjectViewP
             <p className="terminal-loading-copy" role="status">Loading terminal…</p>
           </div>
         ) : isDisconnectedTmuxPlaceholder ? (
-          <div className="tmux-placeholder-view">
-            <div className="tmux-placeholder-card">
-              <div className="tmux-placeholder-label">tmux -CC</div>
-              <h2 className="tmux-placeholder-title">Reconnect to hydrate this tab</h2>
-              <p className="tmux-placeholder-copy">
-                Press <kbd>Cmd</kbd>+<kbd>T</kbd> to open a normal terminal, re-ssh if needed, then run
-                <span className="tmux-placeholder-inline-command">tmux -CC a</span>.
-                Dispatcher will reconnect and hydrate this saved tmux tab.
-              </p>
-              <code className="tmux-placeholder-command">tmux -CC a</code>
-            </div>
-          </div>
+          <TmuxReconnectCard terminalId={layoutId} />
         ) : (
           <SplitContainer
             node={layout}

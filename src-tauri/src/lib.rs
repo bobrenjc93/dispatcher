@@ -7,6 +7,7 @@ mod errors;
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 mod font_panel;
+mod process_argv;
 mod pty_manager;
 mod tauri_host;
 mod renderer_watchdog;
@@ -244,6 +245,7 @@ pub fn run() {
             commands::refresh_pool,
             commands::get_terminal_cwd,
             commands::get_terminal_debug_info,
+            commands::get_terminal_foreground_argv,
             commands::list_live_terminals,
             commands::append_debug_log,
             commands::renderer_heartbeat,

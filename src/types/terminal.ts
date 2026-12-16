@@ -87,4 +87,18 @@ export interface TerminalSession {
   tmuxConnectionKey?: string;
   tmuxWindowId?: string;
   tmuxPaneId?: string;
+  /**
+   * The shell command that makes this tab's connection again: how the server
+   * was reached, with an attach on the end. Worked out while the connection
+   * is up and kept on the tab, so that after this machine restarts -- when
+   * the connection is gone and the tab is all that is left -- there is
+   * something to run. See tmuxReconnect.
+   */
+  tmuxReconnectCommand?: string;
+  /**
+   * A shell opened out of sight to run a reconnect command in. Saved only so
+   * that one left behind when the app quits mid-attempt can be recognised and
+   * closed at the next start, instead of coming back as a stray tab.
+   */
+  isTmuxReconnectTab?: boolean;
 }

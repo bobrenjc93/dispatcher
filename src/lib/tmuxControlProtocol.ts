@@ -1,4 +1,8 @@
-import { multiplexerColourQueryAnswers, type ColourQueryAnswers } from "./backgroundColorQuery";
+import {
+  isSmuxServer,
+  multiplexerColourQueryAnswers,
+  type ColourQueryAnswers,
+} from "./backgroundColorQuery";
 
 export const TMUX_CONTROL_START = "\u001bP1000p";
 export const TMUX_CONTROL_END = "\u001b\\";
@@ -37,6 +41,11 @@ export interface TmuxWindowSnapshot {
   connectionKey?: string;
   /** Present when the server said what it is; see multiplexerColourQueryAnswers. */
   colourQueryAnswers?: ColourQueryAnswers;
+  /**
+   * Which program the server is, when it said. The two are attached to with
+   * different commands, so reconnecting has to know.
+   */
+  multiplexer?: "tmux" | "smux";
 }
 
 export interface TmuxPaneSnapshot {
@@ -423,7 +432,10 @@ export function parseTmuxWindowSnapshot(line: string): TmuxWindowSnapshot | null
     flags,
     ...(connectionKey ? { connectionKey } : {}),
     ...(version
-      ? { colourQueryAnswers: multiplexerColourQueryAnswers({ version, smuxVersion, socketPath }) }
+      ? {
+        colourQueryAnswers: multiplexerColourQueryAnswers({ version, smuxVersion, socketPath }),
+        multiplexer: isSmuxServer({ smuxVersion, socketPath }) ? "smux" as const : "tmux" as const,
+      }
       : {}),
   };
 }
