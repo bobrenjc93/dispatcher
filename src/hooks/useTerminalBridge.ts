@@ -20,6 +20,7 @@ import { useUiStore } from "../stores/useUiStore";
 import { useColorSchemeStore } from "../stores/useColorSchemeStore";
 import { buildFontFamilyCSS } from "../components/common/FontSettings";
 import { findLayoutKeyForTerminal } from "../lib/layoutUtils";
+import { applyModernCharacterWidths } from "../lib/terminalUnicode";
 import {
   getTabStatusTerminalIds,
   getTabTerminalIds,
@@ -1672,6 +1673,8 @@ function createTerminalInstance(terminalId: string): TerminalInstance {
       },
     },
   });
+
+  applyModernCharacterWidths(xterm);
 
   const fitAddon = new FitAddon();
   xterm.loadAddon(fitAddon);

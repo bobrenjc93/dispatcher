@@ -28,6 +28,7 @@
     "@tauri-apps/plugin-shell": "^2.3.5",
     "@xterm/addon-fit": "file:./vendor/xterm.js/addons/addon-fit",
     "@xterm/addon-search": "file:./vendor/xterm.js/addons/addon-search",
+    "@xterm/addon-unicode11": "file:./vendor/xterm.js/addons/addon-unicode11",
     "@xterm/addon-web-links": "file:./vendor/xterm.js/addons/addon-web-links",
     "@xterm/addon-webgl": "file:./vendor/xterm.js/addons/addon-webgl",
     "@xterm/xterm": "file:./vendor/xterm.js",

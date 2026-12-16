@@ -16,6 +16,7 @@ const {
   warmPoolMock: vi.fn(async () => {}),
   appendDebugLogMock: vi.fn(async () => {}),
   createdTerminals: [] as Array<{
+    unicode: { activeVersion: string };
     scrollToBottom: ReturnType<typeof vi.fn>;
     scrollToLine: ReturnType<typeof vi.fn>;
     write: ReturnType<typeof vi.fn>;
@@ -54,6 +55,7 @@ vi.mock("@xterm/xterm", () => {
 
     open = vi.fn();
     loadAddon = vi.fn();
+    unicode = { activeVersion: "6" };
     registerLinkProvider = vi.fn(() => ({ dispose: vi.fn() }));
     parser = { registerOscHandler: vi.fn(() => ({ dispose: vi.fn() })) };
     attachCustomKeyEventHandler = vi.fn();
@@ -100,6 +102,14 @@ vi.mock("@xterm/addon-fit", () => {
 
   return {
     FitAddon: FitAddonMock,
+  };
+});
+
+vi.mock("@xterm/addon-unicode11", () => {
+  class Unicode11AddonMock {}
+
+  return {
+    Unicode11Addon: Unicode11AddonMock,
   };
 });
 
@@ -311,6 +321,14 @@ describe("useTerminalBridge synthetic input", () => {
 
     expect(createdTerminals[0].scrollToBottom).toHaveBeenCalledTimes(1);
     expect(writeTerminalMock).toHaveBeenCalledWith("term-scroll-test", "\u0003");
+  });
+
+  it("measures a new terminal's characters the way programs do", () => {
+    ensureTerminalScreenshotTarget("term-unicode-test");
+
+    // xterm's own default is "6", under which an emoji is one column wide.
+    expect(createdTerminals).toHaveLength(1);
+    expect(createdTerminals[0].unicode.activeVersion).toBe("11");
   });
 
   it("relays a replica's paste for a terminal with nothing mounted", async () => {
