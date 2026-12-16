@@ -1720,6 +1720,141 @@ describe("tmuxControl", () => {
     await expect(inputPromise).resolves.toBe(true);
   });
 
+  /**
+   * A tab that is not showing, running a full-screen program: its output is
+   * thrown away while it is hidden, so what it shows when it is switched to is
+   * whatever the capture taken at that moment brings back.
+   */
+  async function hydrateHiddenFullScreenPane(transportTerminalId: string) {
+    seedTransportTerminal(transportTerminalId);
+    await hydrateSingleWindow(transportTerminalId);
+    const paneTerminalId = getPaneTerminalIdByPaneId("%1");
+    useTerminalStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        other: makeTerminalSession("other"),
+      },
+      activeTerminalId: "other",
+    }));
+    // Alternate screen, and asking to be told about focus -- as Codex does.
+    routeTmuxTransportOutput(
+      transportTerminalId,
+      "%output %1 \\033[?1049h\\033[?1004h\\033[Hworking 21s\n"
+    );
+    writeTerminalMock.mockClear();
+    queueTerminalOutputMock.mockClear();
+    answeredCommands = 0;
+    return paneTerminalId;
+  }
+
+  let answeredCommands = 0;
+
+  /**
+   * Reply, in the order they were written, to every command sent since the
+   * last call: a capture with `screen`, the cursor question with a position,
+   * anything else with an empty success.
+   */
+  async function answerWrittenCommands(transportTerminalId: string, screen: string) {
+    const commands = getWrittenTmuxCommands();
+    while (answeredCommands < commands.length) {
+      const command = commands[answeredCommands];
+      answeredCommands += 1;
+      const lines = command.startsWith("capture-pane ")
+        ? [screen]
+        : command.startsWith("display-message ")
+          ? ["4\t7\t0\t24"]
+          : [];
+      completeTmuxCommandWithLines(transportTerminalId, 100 + answeredCommands, lines);
+    }
+    await flushMicrotasks();
+  }
+
+  function countCaptures(): number {
+    return getWrittenTmuxCommands().filter(
+      (command) => command === "capture-pane -p -e -C -t %1\n"
+    ).length;
+  }
+
+  function paintedFrames(paneTerminalId: string): string[] {
+    return (queueTerminalOutputMock.mock.calls as unknown as [string, string][])
+      .filter(([terminalId, output]) => terminalId === paneTerminalId && output.includes("\u001b[2J"))
+      .map(([, output]) => output);
+  }
+
+  it("shows a full-screen tab's current screen when the terminal reports focus on the way in", async () => {
+    const transportTerminalId = "transport-focus-report-during-focus-capture";
+    const paneTerminalId = await hydrateHiddenFullScreenPane(transportTerminalId);
+
+    useTerminalStore.getState().setActiveTerminal(paneTerminalId);
+    handleTmuxTerminalFocus(paneTerminalId);
+    expect(countCaptures()).toBe(1);
+
+    // xterm tells the program it has focus, by itself, before the capture is
+    // back. Nobody typed.
+    const report = sendInputToTmuxTerminal(paneTerminalId, "\u001b[I");
+    await answerWrittenCommands(transportTerminalId, "working 49s");
+    await expect(report).resolves.toBe(true);
+
+    expect(paintedFrames(paneTerminalId)).toEqual([
+      expect.stringContaining("working 49s"),
+    ]);
+  });
+
+  it("asks again for a full-screen tab's screen when typing made the first capture stale", async () => {
+    const transportTerminalId = "transport-typing-during-focus-capture";
+    const paneTerminalId = await hydrateHiddenFullScreenPane(transportTerminalId);
+
+    useTerminalStore.getState().setActiveTerminal(paneTerminalId);
+    handleTmuxTerminalFocus(paneTerminalId);
+    const typed = sendInputToTmuxTerminal(paneTerminalId, "x");
+    await answerWrittenCommands(transportTerminalId, "frame from before the keystroke");
+    await expect(typed).resolves.toBe(true);
+
+    // That frame predates the keystroke and is not shown...
+    expect(paintedFrames(paneTerminalId)).toEqual([]);
+    expect(countCaptures()).toBe(1);
+
+    // ...but the tab is still owed its screen. Nothing a full-screen program
+    // writes asks for one, so it has to be asked for again here.
+    await vi.advanceTimersByTimeAsync(300);
+    expect(countCaptures()).toBe(2);
+    await answerWrittenCommands(transportTerminalId, "frame with the keystroke in it");
+
+    expect(paintedFrames(paneTerminalId)).toEqual([
+      expect.stringContaining("frame with the keystroke in it"),
+    ]);
+  });
+
+  it("keeps a full-screen tab's repaint owed for as long as the typing goes on", async () => {
+    const transportTerminalId = "transport-typing-keeps-repaint-owed";
+    const paneTerminalId = await hydrateHiddenFullScreenPane(transportTerminalId);
+
+    useTerminalStore.getState().setActiveTerminal(paneTerminalId);
+    handleTmuxTerminalFocus(paneTerminalId);
+    void sendInputToTmuxTerminal(paneTerminalId, "a");
+    await answerWrittenCommands(transportTerminalId, "stale frame");
+    expect(countCaptures()).toBe(1);
+
+    // Each keystroke puts the repaint off again rather than cancelling it.
+    await vi.advanceTimersByTimeAsync(200);
+    void sendInputToTmuxTerminal(paneTerminalId, "b");
+    await answerWrittenCommands(transportTerminalId, "unused");
+    await vi.advanceTimersByTimeAsync(200);
+    void sendInputToTmuxTerminal(paneTerminalId, "c");
+    await answerWrittenCommands(transportTerminalId, "unused");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(countCaptures()).toBe(1);
+
+    // Once the typing stops, it happens.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(countCaptures()).toBe(2);
+    await answerWrittenCommands(transportTerminalId, "frame after a, b and c");
+
+    expect(paintedFrames(paneTerminalId)).toEqual([
+      expect.stringContaining("frame after a, b and c"),
+    ]);
+  });
+
   it("does not schedule live visible redraw repairs while an alternate-screen app is active", async () => {
     const transportTerminalId = "transport-visible-redraw-alternate-screen";
     seedTransportTerminal(transportTerminalId);

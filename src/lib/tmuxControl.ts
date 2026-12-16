@@ -213,6 +213,9 @@ interface TmuxPaneState {
   historyRefreshRetryDeadline: number;
   historyRefreshRetryAttempts: number;
   visibleRedrawTimer: number | null;
+  // Why the repair waiting on that timer was asked for, so that something
+  // which has to put the repair off can ask for the same one again.
+  visibleRedrawReason: string | null;
   visibleRedrawRaceCount: number;
   // When the currently pending repair was first asked for. The quiet-output
   // wait is measured against this so a pane that never goes quiet still gets
@@ -680,6 +683,7 @@ function ensurePaneHistoryCaptureState(pane: TmuxPaneState) {
   pane.historyRefreshRetryDeadline ??= 0;
   pane.historyRefreshRetryAttempts ??= 0;
   pane.visibleRedrawTimer ??= null;
+  pane.visibleRedrawReason ??= null;
   pane.visibleRedrawRaceCount ??= 0;
   pane.visibleRedrawRequestedAt ??= 0;
   pane.backgroundViewportRefreshTimer ??= null;
@@ -1232,6 +1236,7 @@ function recoverControlSessionFromStore(sessionId: string): TmuxControlSession |
       historyRefreshRetryDeadline: 0,
       historyRefreshRetryAttempts: 0,
       visibleRedrawTimer: null,
+      visibleRedrawReason: null,
       visibleRedrawRaceCount: 0,
       visibleRedrawRequestedAt: 0,
       backgroundViewportRefreshTimer: null,
@@ -2613,6 +2618,7 @@ function upsertWindowProjection(
         historyRefreshRetryDeadline: 0,
         historyRefreshRetryAttempts: 0,
         visibleRedrawTimer: null,
+        visibleRedrawReason: null,
         visibleRedrawRaceCount: 0,
         visibleRedrawRequestedAt: 0,
         backgroundViewportRefreshTimer: null,
@@ -3027,6 +3033,7 @@ function clearPaneVisibleRedraw(pane: TmuxPaneState) {
     window.clearTimeout(pane.visibleRedrawTimer);
     pane.visibleRedrawTimer = null;
   }
+  pane.visibleRedrawReason = null;
   pane.visibleRedrawRequestedAt = 0;
 }
 
@@ -3222,14 +3229,24 @@ function clearPaneRenderingTimers(pane: TmuxPaneState) {
   clearPaneBackgroundViewportRefresh(pane);
 }
 
-function markPaneUserInput(pane: TmuxPaneState, reason: string) {
+function markPaneUserInput(session: TmuxControlSession, pane: TmuxPaneState, reason: string) {
   ensurePaneHistoryCaptureState(pane);
+  // A capture already on its way was asked for before this input, so the frame
+  // it brings back is one the user has since acted on. Moving the generation on
+  // is what makes redrawVisiblePaneContent drop that frame when it lands.
   pane.inputGeneration += 1;
-  // A visible redraw is only a repair for output we have already observed. Once
-  // the user types or pastes, the pane has a new pending tmux state that may not
-  // have produced %output yet. Let the resulting tmux output drive the next
-  // repair instead of letting an older capture repaint over the keystroke.
+  // A repair that has not been sent yet is put off, not forgotten. It used to
+  // be dropped here on the reasoning that the output the keystroke produces
+  // would ask for another. That holds on the normal screen. On the alternate
+  // screen output never asks for a repair, so the one that was owed -- for
+  // output this window threw away while the tab was hidden, say -- was simply
+  // gone, and the pane kept its old picture with the program's small updates
+  // drawn over it.
+  const owedReason = pane.visibleRedrawTimer !== null ? pane.visibleRedrawReason : null;
   clearPaneVisibleRedraw(pane);
+  if (owedReason !== null) {
+    schedulePaneVisibleRedraw(session, pane, owedReason, TMUX_VISIBLE_REDRAW_RETRY_MS);
+  }
   debugLog("tmux.input", "invalidate visible redraws", {
     terminalId: pane.terminalId,
     paneId: pane.paneId,
@@ -3491,6 +3508,7 @@ function schedulePaneVisibleRedraw(
   const paneId = pane.paneId;
   const terminalId = pane.terminalId;
   const nextDelayMs = getVisibleRedrawRetryDelayMs(pane, delayMs);
+  pane.visibleRedrawReason = reason;
   pane.visibleRedrawTimer = window.setTimeout(() => {
     const currentPane = session.panes.get(paneId);
     if (!currentPane || currentPane.terminalId !== terminalId) {
@@ -3499,6 +3517,7 @@ function schedulePaneVisibleRedraw(
 
     ensurePaneHistoryCaptureState(currentPane);
     currentPane.visibleRedrawTimer = null;
+    currentPane.visibleRedrawReason = null;
     if (!session.controlModeActive || !isPaneVisibleInActiveWindow(session, currentPane)) {
       return;
     }
@@ -4795,6 +4814,46 @@ function settleOutputActivity(
   return "keep";
 }
 
+/**
+ * Whether input is the terminal announcing that it gained or lost focus.
+ *
+ * xterm writes this by itself when a program has asked for focus events, as
+ * Codex and pi do. It arrives through the same path as a keystroke.
+ */
+function isTerminalFocusReport(data: string): boolean {
+  return data === "\u001b[I" || data === "\u001b[O";
+}
+
+/**
+ * Ask again for a repair whose capture was thrown away because the user typed.
+ *
+ * The capture was stale; the reason it was taken is not. Whatever asked for it
+ * -- focus, a resize, output that needed tidying -- left the pane owed a
+ * repaint, and the programs these panes run only rewrite the cells they think
+ * changed, so nothing they write later makes up for it. The branch for a
+ * capture that raced output has always asked again for this reason, and so does
+ * the history capture; this one returned and left the pane as it was.
+ *
+ * A hidden pane is left alone: its next output asks for a fresh sample, and
+ * showing it asks for a repaint.
+ */
+function retryVisibleRedrawDroppedForInput(
+  session: TmuxControlSession,
+  pane: TmuxPaneState,
+  reason: string,
+  options?: { backgroundRefresh?: boolean }
+) {
+  if (options?.backgroundRefresh) {
+    return;
+  }
+  schedulePaneVisibleRedraw(
+    session,
+    pane,
+    reason.includes("after-input") ? reason : `${reason}-after-input`,
+    TMUX_VISIBLE_REDRAW_RETRY_MS
+  );
+}
+
 async function redrawVisiblePaneContent(
   session: TmuxControlSession,
   pane: TmuxPaneState,
@@ -4874,6 +4933,7 @@ async function redrawVisiblePaneContent(
       inputGeneration,
       currentInputGeneration: currentPane.inputGeneration,
     });
+    retryVisibleRedrawDroppedForInput(session, currentPane, reason, options);
     return;
   }
   if (
@@ -4985,6 +5045,7 @@ async function redrawVisiblePaneContent(
       inputGeneration,
       currentInputGeneration: currentPane.inputGeneration,
     });
+    retryVisibleRedrawDroppedForInput(session, currentPane, reason, options);
     return;
   }
   if (
@@ -6501,7 +6562,7 @@ export async function clearTmuxTerminal(terminalId: string): Promise<boolean> {
   }
 
   ensurePaneHistoryCaptureState(pane);
-  markPaneUserInput(pane, "clear-history");
+  markPaneUserInput(session, pane, "clear-history");
   pane.contentClearGeneration += 1;
   pane.initialContentCaptured = true;
   pane.historySize = 0;
@@ -6633,7 +6694,7 @@ async function performTmuxPaste(
   if (holdInputForQuietControlStream(session, pane, normalized, "paste")) {
     return false;
   }
-  markPaneUserInput(pane, "paste");
+  markPaneUserInput(session, pane, "paste");
   lastSessionInputAt.set(session, Date.now());
 
   const bufferName = `dispatcher-paste-${Date.now().toString(36)}-${tmuxPasteBufferSequence++}`;
@@ -6774,7 +6835,14 @@ export async function sendInputToTmuxTerminal(terminalId: string, data: string):
     return false;
   }
 
-  markPaneUserInput(pane, "send-keys");
+  // The terminal reports its own focus to a program that asked to be told. It
+  // is sent the moment a tab is switched to, which is exactly while the capture
+  // that brings that tab up to date is on its way -- so counted as typing, it
+  // cancelled that capture every time, for every program that asks. Nobody
+  // typed anything.
+  if (!isTerminalFocusReport(data)) {
+    markPaneUserInput(session, pane, "send-keys");
+  }
   lastSessionInputAt.set(session, Date.now());
   debugLog("tmux.input", "send", {
     terminalId,
