@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useTerminalStore } from "../../stores/useTerminalStore";
 import { isPrimaryClient } from "../../lib/replication";
 import {
+  reconnectCommandReachesAnotherSession,
   reconnectTmuxConnection,
   showTmuxReconnectTab,
   useTmuxReconnectStore,
@@ -37,12 +38,16 @@ export function TmuxReconnectCard({ terminalId }: { terminalId: string }) {
   const status = useTmuxReconnectStore((s) =>
     connectionKey ? s.byConnection[connectionKey] : undefined
   );
+  const reachesAnotherSession = useTerminalStore((s) =>
+    reconnectCommandReachesAnotherSession(s.sessions, connectionKey)
+  );
   const now = useNow(status?.phase === "waiting");
 
   const view = describeTmuxReconnect({
     host: parseTmuxConnectionKey(connectionKey)?.host ?? null,
     command: savedCommand,
     status,
+    reachesAnotherSession,
     now,
     canAct: isPrimaryClient(),
   });
@@ -88,11 +93,11 @@ export function TmuxReconnectCard({ terminalId }: { terminalId: string }) {
         {view.output && <pre className="tmux-placeholder-output">{view.output}</pre>}
         {view.actions.length > 0 && (
           <div className="tmux-placeholder-actions">
-            {view.actions.map((action, index) => (
+            {view.actions.map((action) => (
               <button
                 key={action}
                 type="button"
-                className={`dialog-btn ${index === 0 ? "dialog-btn-confirm" : "dialog-btn-cancel"}`}
+                className={`dialog-btn ${action === view.mainAction ? "dialog-btn-confirm" : "dialog-btn-cancel"}`}
                 onClick={() => run(action)}
               >
                 {TMUX_RECONNECT_ACTION_LABELS[action]}

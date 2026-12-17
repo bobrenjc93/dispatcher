@@ -8,9 +8,11 @@ const {
   getTerminalViewportSizeMock,
   ensureTerminalOutputChannelMock,
   queueTerminalOutputMock,
+  readTerminalScrollbackTextMock,
   syncTerminalFrontendSizeMock,
   writeTerminalMock,
 } = vi.hoisted(() => ({
+  readTerminalScrollbackTextMock: vi.fn((_terminalId: string) => ""),
   ensureTerminalOutputChannelMock: vi.fn(),
   focusTerminalInstanceMock: vi.fn(),
   getTerminalForegroundArgvMock: vi.fn(async (_terminalId: string): Promise<string[] | null> => null),
@@ -37,7 +39,7 @@ vi.mock("../../hooks/useTerminalBridge", () => ({
   getTerminalCellSize: getTerminalCellSizeMock,
   getTerminalViewportSize: getTerminalViewportSizeMock,
   queueTerminalOutput: queueTerminalOutputMock,
-  readTerminalScrollbackText: vi.fn(() => ""),
+  readTerminalScrollbackText: readTerminalScrollbackTextMock,
   syncTerminalFrontendSize: syncTerminalFrontendSizeMock,
 }));
 
@@ -582,6 +584,8 @@ describe("tmuxControl", () => {
     ensureTerminalOutputChannelMock.mockReset();
     getTerminalForegroundArgvMock.mockReset();
     getTerminalForegroundArgvMock.mockResolvedValue(null);
+    readTerminalScrollbackTextMock.mockReset();
+    readTerminalScrollbackTextMock.mockReturnValue("");
     clearStatusResizeSuppressionsForTests();
     resetTmuxRuntime();
     resetTmuxReconnectForTests();
@@ -5059,6 +5063,36 @@ describe("tmuxControl", () => {
       const activeTerminalId = useTerminalStore.getState().activeTerminalId!;
       expect(findTerminalIds(useLayoutStore.getState().layouts["saved-two"])).toContain(activeTerminalId);
       expect(getWrittenTmuxCommands()).toContain("select-window -t @2\n");
+    });
+
+    it("brings a waiting prompt to the user, and puts them back once it is answered", async () => {
+      seedSavedTabs();
+      reconnectSavedTmuxConnections("startup");
+      await vi.advanceTimersByTimeAsync(100);
+      const transport = reconnectTabId();
+      expect(useTerminalStore.getState().activeTerminalId).toBe("saved-two");
+
+      // The command gets as far as a passcode prompt, in a tab nobody can see.
+      readTerminalScrollbackTextMock.mockImplementation((terminalId: string) =>
+        terminalId === transport ? "(me@gpu-dev) Duo two-factor login for me\nPasscode:" : ""
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(useTerminalStore.getState().activeTerminalId).toBe(transport);
+      expect(getSidebarTerminalIds()).toEqual(["saved-one", "saved-two", transport]);
+      writeTerminalMock.mockClear();
+
+      // It is answered, and the server attaches.
+      readTerminalScrollbackTextMock.mockReturnValue("");
+      await serverAttaches(transport);
+
+      // Back on the tab they were taken from -- not on the window the server
+      // remembered -- and the tab that carried the prompt is out of the way.
+      const activeTerminalId = useTerminalStore.getState().activeTerminalId!;
+      expect(findTerminalIds(useLayoutStore.getState().layouts["saved-two"])).toContain(activeTerminalId);
+      expect(getWrittenTmuxCommands()).toContain("select-window -t @2\n");
+      expect(getSidebarTerminalIds()).toEqual(["saved-one", "saved-two"]);
+      expect(useTmuxReconnectStore.getState().byConnection).toEqual({});
     });
 
     it("follows tmux to its current window when the user attached by hand", async () => {

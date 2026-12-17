@@ -55,9 +55,9 @@ import {
 } from "./replication";
 import { noteControlModeStarted } from "./tmuxAttachWatchdog";
 import {
-  isUnattendedTmuxReconnectTransport,
   noteTmuxControlSessionHydrated,
   reconnectCommandForConnection,
+  reconnectFocusAfterAttach,
 } from "./tmuxReconnect";
 import { carryOverTabSettings } from "./tabSettingsCarryOver";
 import {
@@ -5591,31 +5591,33 @@ async function hydrateControlSession(session: TmuxControlSession) {
       ? (panesByWindowId.get(activeWindow.windowId) ?? []).find((pane) => pane.isActive)
         ?? (panesByWindowId.get(activeWindow.windowId) ?? [])[0]
       : null;
-    // A connection Dispatcher remade by itself leaves the user on the tab they
-    // are on. tmux's current window is the one from before the connection
-    // was lost; the tab being looked at now is the newer fact, so tmux is
-    // told about it instead of the screen being moved to match tmux.
-    const reconnectedUnattended = isUnattendedTmuxReconnectTransport(session.transportTerminalId);
+    // A connection Dispatcher remade by itself leaves the user where they
+    // are, or puts them back where they were if they were brought to its tab
+    // to answer a prompt. tmux's current window is the one from before the
+    // connection was lost; the tab the user is on is the newer fact, so tmux
+    // is told about it instead of the screen being moved to match tmux.
+    const focusPlan = reconnectFocusAfterAttach(session.transportTerminalId);
+    const stayOnTerminalId = focusPlan === "default" ? null : focusPlan.stayOn;
     if (activeWindow && activePane) {
       setFocusedTmuxPane(session, activeWindow.windowId, activePane.paneId, {
-        allowWindowSwitch: !reconnectedUnattended,
+        allowWindowSwitch: stayOnTerminalId === null,
       });
     }
-    if (reconnectedUnattended) {
-      const lookedAtTerminalId = useTerminalStore.getState().activeTerminalId;
-      const lookedAt = lookedAtTerminalId ? getTerminalSession(lookedAtTerminalId) : null;
+    if (stayOnTerminalId !== null && getTerminalSession(stayOnTerminalId)) {
+      // What a click on the tab does. A saved tab was a single empty
+      // terminal, and if this connection has just filled it in, the pane
+      // that took its place is the one to type into.
+      const targetTerminalId = resolvePreferredTerminalFocus(stayOnTerminalId);
+      if (useTerminalStore.getState().activeTerminalId !== targetTerminalId) {
+        useTerminalStore.getState().setActiveTerminal(targetTerminalId);
+        focusTerminalInstance(targetTerminalId);
+      }
+      const target = getTerminalSession(targetTerminalId);
       if (
-        lookedAtTerminalId
-        && lookedAt?.tmuxControlSessionId === session.id
-        && lookedAt.tmuxWindowId !== activeWindow?.windowId
+        target?.tmuxControlSessionId === session.id
+        && target.tmuxWindowId !== activeWindow?.windowId
       ) {
-        // What a click on the tab does: the saved tab was a single empty
-        // terminal, and the pane that has just taken its place is the one
-        // to type into.
-        const paneTerminalId = resolvePreferredTerminalFocus(lookedAtTerminalId);
-        useTerminalStore.getState().setActiveTerminal(paneTerminalId);
-        focusTerminalInstance(paneTerminalId);
-        handleTmuxTerminalFocus(paneTerminalId);
+        handleTmuxTerminalFocus(targetTerminalId);
       }
     }
     queueHydratedInitialPaneCaptures(

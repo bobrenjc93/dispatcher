@@ -54,6 +54,8 @@ import {
   isUnattendedTmuxReconnectTransport,
   noteTmuxControlSessionHydrated,
   reconnectCommandForConnection,
+  reconnectCommandReachesAnotherSession,
+  reconnectFocusAfterAttach,
   reconnectSavedTmuxConnections,
   reconnectTmuxConnection,
   recordReconnectCommandsForLiveConnections,
@@ -665,6 +667,293 @@ describe("reconnecting saved tabs when the app starts", () => {
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(statusOf(DEVBOX)).toBeUndefined();
+    expect(reconnectTabIds()).toEqual([]);
+  });
+});
+
+describe("when a command stops to ask for something", () => {
+  /** The command in a tab gets as far as a prompt and waits there. */
+  function asksForPasscode(terminalId: string) {
+    screens.set(
+      terminalId,
+      `${screens.get(terminalId) ?? ""}(me@devbox) Duo two-factor login for me\nEnter a passcode:\nPasscode:`
+    );
+  }
+
+  /** The prompt in a tab is answered, and the command carries on. */
+  function answers(terminalId: string) {
+    screens.set(terminalId, `${screens.get(terminalId) ?? ""}\nSuccess. Logging you in...`);
+  }
+
+  function tabOf(connectionKey: string): string {
+    const terminalId = statusOf(connectionKey).terminalId;
+    expect(terminalId).not.toBeNull();
+    return terminalId!;
+  }
+
+  it("brings the prompt in front of the user at once", async () => {
+    seedWorkspace([savedTab("one", DEVBOX, DEVBOX_COMMAND), makeSession("mine")], "mine");
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const tab = tabOf(DEVBOX);
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting", prompt: null, revealed: false });
+    expect(useTerminalStore.getState().activeTerminalId).toBe("mine");
+
+    asksForPasscode(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting", prompt: "Passcode:", revealed: true });
+    expect(useTerminalStore.getState().activeTerminalId).toBe(tab);
+    expect(nodeOf(tab)?.hidden).toBe(false);
+    // Nothing more is typed into it, and it is not closed.
+    expect(typedInto(tab)).toHaveLength(1);
+    expect(closeTerminalMock).not.toHaveBeenCalled();
+    // Once it attaches, the user goes back to where they were.
+    expect(reconnectFocusAfterAttach(tab)).toEqual({ stayOn: "mine" });
+
+    answers(tab);
+    attach(tab, DEVBOX);
+    expect(statusOf(DEVBOX)).toBeUndefined();
+  });
+
+  it("brings several servers' prompts forward one at a time", async () => {
+    seedWorkspace(
+      [
+        savedTab("one", DEVBOX, DEVBOX_COMMAND),
+        savedTab("two", OTHER, "x2ssh -et otherbox -c 'smux -CC a'"),
+        makeSession("mine"),
+      ],
+      "mine"
+    );
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const first = tabOf(DEVBOX);
+    const second = tabOf(OTHER);
+    asksForPasscode(first);
+    asksForPasscode(second);
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    // Both are known to be asking; only one has taken the screen.
+    expect(statusOf(DEVBOX)).toMatchObject({ prompt: "Passcode:", revealed: true });
+    expect(statusOf(OTHER)).toMatchObject({ prompt: "Passcode:", revealed: false });
+    expect(useTerminalStore.getState().activeTerminalId).toBe(first);
+    expect(nodeOf(second)?.hidden).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(useTerminalStore.getState().activeTerminalId).toBe(first);
+    expect(statusOf(OTHER).revealed).toBe(false);
+
+    // The first is answered, and the second takes its place without waiting
+    // for the first to finish connecting.
+    answers(first);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting", prompt: null });
+    expect(useTerminalStore.getState().activeTerminalId).toBe(second);
+    expect(statusOf(OTHER).revealed).toBe(true);
+
+    // The first attaching leaves the user at the second prompt.
+    expect(reconnectFocusAfterAttach(first)).toEqual({ stayOn: second });
+    attach(first, DEVBOX);
+    expect(useTerminalStore.getState().activeTerminalId).toBe(second);
+
+    // And the last one attaching sends them back to where they started.
+    answers(second);
+    expect(reconnectFocusAfterAttach(second)).toEqual({ stayOn: "mine" });
+    attach(second, OTHER);
+    expect(useTmuxReconnectStore.getState().byConnection).toEqual({});
+  });
+
+  it("waits for a pause in the user's typing before taking the screen", async () => {
+    seedWorkspace([savedTab("one", DEVBOX, DEVBOX_COMMAND), makeSession("mine")], "mine");
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const tab = tabOf(DEVBOX);
+
+    asksForPasscode(tab);
+    useTerminalStore.getState().patchSession("mine", { lastUserInputAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(2_000);
+    // Known to be asking, and said so on the saved tab, but not in the way.
+    expect(statusOf(DEVBOX)).toMatchObject({ prompt: "Passcode:", revealed: false });
+    expect(useTerminalStore.getState().activeTerminalId).toBe("mine");
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(useTerminalStore.getState().activeTerminalId).toBe(tab);
+  });
+
+  it("stops bringing prompts forward once the user has walked away from one", async () => {
+    seedWorkspace(
+      [
+        savedTab("one", DEVBOX, DEVBOX_COMMAND),
+        savedTab("two", OTHER, "x2ssh -et otherbox -c 'smux -CC a'"),
+        makeSession("mine"),
+      ],
+      "mine"
+    );
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const first = tabOf(DEVBOX);
+    const second = tabOf(OTHER);
+    asksForPasscode(first);
+    asksForPasscode(second);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(useTerminalStore.getState().activeTerminalId).toBe(first);
+
+    useTerminalStore.getState().setActiveTerminal("mine");
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(useTerminalStore.getState().activeTerminalId).toBe("mine");
+    expect(statusOf(OTHER)).toMatchObject({ prompt: "Passcode:", revealed: false });
+    // Both go on waiting for their answers.
+    expect(statusOf(DEVBOX).phase).toBe("connecting");
+    expect(closeTerminalMock).not.toHaveBeenCalled();
+
+    // Asked for, a tab still comes; and one that was asked for leaves the
+    // user where an attach normally does.
+    expect(showTmuxReconnectTab(OTHER)).toBe(true);
+    expect(useTerminalStore.getState().activeTerminalId).toBe(second);
+    expect(reconnectFocusAfterAttach(second)).toBe("default");
+  });
+
+  it("stops saying it is asking once the answer has been given", async () => {
+    seedWorkspace([savedTab("one", DEVBOX, DEVBOX_COMMAND), makeSession("mine")], "mine");
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const tab = tabOf(DEVBOX);
+    asksForPasscode(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(statusOf(DEVBOX).prompt).toBe("Passcode:");
+
+    // The wrong answer: the command gives up and the shell says so.
+    commandReturns(tab, "\nPermission denied (keyboard-interactive).");
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "stopped", prompt: null, revealed: true, terminalId: tab });
+    expect(statusOf(DEVBOX).lastOutput).toContain("Permission denied");
+  });
+});
+
+describe("tabs saved under several sessions with one command", () => {
+  // The same machine and socket, where the server has been replaced since
+  // the older tabs were saved.
+  const NEWER = JSON.stringify(["devbox", "/tmp/smux-1081/default", "$0", "1799999999"]);
+
+  it("runs the command once for all of them", async () => {
+    seedWorkspace(
+      [
+        savedTab("old-one", DEVBOX, DEVBOX_COMMAND),
+        savedTab("old-two", DEVBOX, DEVBOX_COMMAND),
+        savedTab("new-one", NEWER, DEVBOX_COMMAND),
+      ],
+      "new-one"
+    );
+    commandsKeepRunning();
+
+    expect(reconnectSavedTmuxConnections("startup")).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    const tabs = reconnectTabIds();
+    expect(tabs).toHaveLength(1);
+    expect(typedInto(tabs[0])).toEqual([buildReconnectShellLine(DEVBOX_COMMAND)]);
+    // Every one of the saved tabs says the same thing.
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting", attempt: 1, terminalId: tabs[0] });
+    expect(statusOf(NEWER)).toMatchObject({ phase: "connecting", attempt: 1, terminalId: tabs[0] });
+  });
+
+  it("brings back the session the command reaches and says the others are gone", async () => {
+    seedWorkspace([savedTab("old", DEVBOX, DEVBOX_COMMAND), savedTab("new", NEWER, DEVBOX_COMMAND)]);
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const [tab] = reconnectTabIds();
+
+    attach(tab, NEWER);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(statusOf(NEWER)).toBeUndefined();
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "gone", terminalId: null });
+    const sessions = useTerminalStore.getState().sessions;
+    expect(sessions.new.tmuxControlSessionId).toBe(tab);
+    expect(sessions.old.tmuxControlSessionId).toBeUndefined();
+    expect(sessions[tab].backendKind).toBe("tmux-transport");
+    expect(closeTerminalMock).not.toHaveBeenCalled();
+    // And nothing goes looking for the old one again.
+    expect(reconnectTabIds()).toEqual([]);
+    expect(reconnectCommandReachesAnotherSession(sessions, DEVBOX)).toBe(true);
+    expect(reconnectCommandReachesAnotherSession(sessions, NEWER)).toBe(false);
+    expect(reconnectTmuxConnection(DEVBOX)).toBe(false);
+  });
+
+  it("retries for all of them together", async () => {
+    seedWorkspace([savedTab("old", DEVBOX, DEVBOX_COMMAND), savedTab("new", NEWER, DEVBOX_COMMAND)]);
+    commandsFailWith("Could not reach the ET server: devbox:8080");
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "waiting", attempt: 1 });
+    expect(statusOf(NEWER)).toMatchObject({ phase: "waiting", attempt: 1 });
+    expect(closeTerminalMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting", attempt: 2 });
+    expect(statusOf(NEWER)).toMatchObject({ phase: "connecting", attempt: 2 });
+    expect(reconnectTabIds()).toHaveLength(1);
+  });
+
+  it("leaves alone a session whose command is already connected to another", async () => {
+    // The app starts with the newer session's connection still up.
+    seedWorkspace([
+      savedTab("old", DEVBOX, DEVBOX_COMMAND),
+      { ...savedTab("new", NEWER, DEVBOX_COMMAND), tmuxControlSessionId: "transport" },
+      savedTab("elsewhere", OTHER, "x2ssh -et otherbox -c 'smux -CC a'"),
+    ]);
+    commandsKeepRunning();
+
+    // Only the other machine's.
+    expect(reconnectSavedTmuxConnections("startup")).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(statusOf(DEVBOX)).toBeUndefined();
+    expect(statusOf(OTHER)).toMatchObject({ phase: "connecting" });
+    expect(reconnectTabIds()).toHaveLength(1);
+    expect(reconnectTmuxConnection(DEVBOX)).toBe(false);
+    expect(reconnectTabIds()).toHaveLength(1);
+  });
+
+  it("covers them all when the user asks for one of them", async () => {
+    seedWorkspace([savedTab("old", DEVBOX, DEVBOX_COMMAND), savedTab("new", NEWER, DEVBOX_COMMAND)]);
+    commandsKeepRunning();
+
+    expect(reconnectTmuxConnection(NEWER)).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(reconnectTabIds()).toHaveLength(1);
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "connecting" });
+    expect(statusOf(NEWER)).toMatchObject({ phase: "connecting" });
+    expect(showTmuxReconnectTab(DEVBOX)).toBe(true);
+    expect(statusOf(NEWER).revealed).toBe(true);
+  });
+
+  it("settles them all when the user connects by hand first", async () => {
+    seedWorkspace([
+      savedTab("old", DEVBOX, DEVBOX_COMMAND),
+      savedTab("new", NEWER, DEVBOX_COMMAND),
+      makeSession("by-hand"),
+    ]);
+    commandsKeepRunning();
+    reconnectSavedTmuxConnections("startup");
+    await vi.advanceTimersByTimeAsync(1_500);
+    const [tab] = reconnectTabIds();
+
+    attach("by-hand", NEWER);
+
+    expect(statusOf(NEWER)).toBeUndefined();
+    expect(statusOf(DEVBOX)).toMatchObject({ phase: "gone" });
+    expect(closeTerminalMock).toHaveBeenCalledWith(tab);
     expect(reconnectTabIds()).toEqual([]);
   });
 });

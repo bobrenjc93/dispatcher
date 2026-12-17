@@ -7,6 +7,7 @@ import {
   buildReconnectShellLine,
   buildTmuxAttachCommand,
   buildTmuxReconnectCommand,
+  findCredentialPrompt,
   parseTmuxConnectionKey,
   readReconnectCommandOutput,
   RECONNECT_ENDED_MARKER,
@@ -341,5 +342,40 @@ describe("the line typed into the shell", () => {
     );
     expect(readReconnectCommandOutput(screen, 1)).toBe("me@mac ~ %");
     expect(readReconnectCommandOutput(`me@mac ~ % ${buildReconnectShellLine(command)}`, 6)).toBeNull();
+  });
+});
+
+describe("seeing that a command has stopped to ask for something", () => {
+  const typed = `me@mac ~ % ${buildReconnectShellLine("x2ssh -et devbox -c 'smux -CC a'")}`;
+
+  it("finds the prompt the cursor is waiting at", () => {
+    expect(findCredentialPrompt(`${typed}(me@devbox) Duo two-factor login for me\nEnter a passcode:\nPasscode:`))
+      .toBe("Passcode:");
+    expect(findCredentialPrompt(`${typed}me@devbox's password: `)).toBe("me@devbox's password:");
+    expect(findCredentialPrompt(`${typed}Enter passphrase for key '/Users/me/.ssh/id_ed25519': `))
+      .toBe("Enter passphrase for key '/Users/me/.ssh/id_ed25519':");
+    expect(findCredentialPrompt(`${typed}Passcode or option (1-3): `)).toBe("Passcode or option (1-3):");
+    expect(findCredentialPrompt(`${typed}Verification code: `)).toBe("Verification code:");
+    expect(
+      findCredentialPrompt(`${typed}Are you sure you want to continue connecting (yes/no/[fingerprint])? `)
+    ).toBe("Are you sure you want to continue connecting (yes/no/[fingerprint])?");
+  });
+
+  it("finds nothing while the command is simply running, or once it is past the prompt", () => {
+    expect(findCredentialPrompt("")).toBeNull();
+    expect(findCredentialPrompt("me@mac ~ % ")).toBeNull();
+    // The line as typed, which the shell echoes back, is not a prompt.
+    expect(findCredentialPrompt(typed)).toBeNull();
+    expect(findCredentialPrompt(`${typed}Connecting to devbox...`)).toBeNull();
+    expect(findCredentialPrompt(`${typed}Passcode:\nSuccess. Logging you in...`)).toBeNull();
+    // Something that only mentions a password.
+    expect(findCredentialPrompt(`${typed}Your password expires in 3 days.`)).toBeNull();
+    expect(findCredentialPrompt(`${typed}Password accepted: welcome`)).toBeNull();
+  });
+
+  it("keeps a long prompt to a length that can be shown", () => {
+    const prompt = findCredentialPrompt(`${typed}${"x".repeat(300)} password:`);
+    expect(prompt).toHaveLength(120);
+    expect(prompt!.endsWith("password:")).toBe(true);
   });
 });

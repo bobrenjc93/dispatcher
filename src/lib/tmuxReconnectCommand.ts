@@ -446,3 +446,27 @@ export function readReconnectCommandOutput(terminalText: string, maxLines: numbe
     .filter((line) => line.trim() !== "" && !isReconnectBookkeepingLine(line));
   return lines.length === 0 ? null : lines.slice(-maxLines).join("\n");
 }
+
+/**
+ * The line a reconnect command has stopped at to ask the user for something
+ * -- a password, a passcode, a yes to a host key -- or null when it has not.
+ *
+ * Only ever the last line of the terminal: a prompt is where the cursor is
+ * waiting. Reaching a machine afresh, which is what happens after a restart,
+ * is exactly when these are asked, and the tab the command runs in is one
+ * nobody can see.
+ */
+export function findCredentialPrompt(terminalText: string): string | null {
+  const lines = terminalText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const last = lines[lines.length - 1];
+  if (!last) {
+    return null;
+  }
+  const asks =
+    /\b(pass(code|word|phrase)|verification code|one[- ]time (code|password)|otp|security (code|key)|pin)\b[^:]{0,60}:$/i.test(last)
+    || /\(yes\/no(\/\[fingerprint\])?\)\??$/i.test(last);
+  return asks ? last.slice(-120) : null;
+}

@@ -48,6 +48,7 @@ import { onTerminalExit } from "./terminalEvents";
 import {
   buildReconnectShellLine,
   buildTmuxReconnectCommand,
+  findCredentialPrompt,
   parseTmuxConnectionKey,
   readReconnectCommandOutput,
   reconnectCommandHasEnded,
@@ -76,6 +77,11 @@ export interface TmuxReconnectStatus {
   attempt: number;
   /** Connecting for long enough that it is probably waiting on the user. */
   slow: boolean;
+  /**
+   * The line the command has stopped at to ask for a password, a passcode or
+   * a yes, while it is stopped there.
+   */
+  prompt: string | null;
   /** When the next attempt starts, while one is due. */
   nextAttemptAt: number | null;
   /** The tab the command runs in, while this still has one. */
@@ -116,6 +122,19 @@ interface TmuxReconnectRuntime {
   recordedTransports: Map<string, string>;
   lastGeneration: number;
   listening: boolean;
+  /**
+   * Reconnections that cover more than one connection: the connection each
+   * is filed under, and all the connections it is for.
+   */
+  groups: Map<string, string[]>;
+  /** The reconnection whose prompt was last brought to the user, if any. */
+  promptInFront: string | null;
+  /** Tabs brought forward for a prompt, as opposed to ones asked for. */
+  forwardedTabs: Set<string>;
+  /** The tab the user was on before the first prompt was brought to them. */
+  returnToTerminalId: string | null;
+  /** The user walked away from a prompt; no more are brought forward. */
+  autoForwardPaused: boolean;
 }
 
 function createReconnectStore() {
@@ -141,9 +160,22 @@ function getRuntime(): TmuxReconnectRuntime {
       recordedTransports: new Map(),
       lastGeneration: 0,
       listening: false,
+      groups: new Map(),
+      promptInFront: null,
+      forwardedTabs: new Set(),
+      returnToTerminalId: null,
+      autoForwardPaused: false,
     };
   }
-  return globalThis.__dispatcherTmuxReconnectRuntime;
+  const runtime = globalThis.__dispatcherTmuxReconnectRuntime;
+  // State left on the page by an earlier copy of this module, swapped out in
+  // development, has only what that copy knew to keep.
+  runtime.groups ??= new Map();
+  runtime.forwardedTabs ??= new Set();
+  runtime.promptInFront ??= null;
+  runtime.returnToTerminalId ??= null;
+  runtime.autoForwardPaused ??= false;
+  return runtime;
 }
 
 /**
@@ -179,12 +211,54 @@ const GIVE_UP_AFTER_MS = 10 * 60_000;
 const LAUNCH_STAGGER_MS = 250;
 /** How much of a failed attempt's output is kept to show. */
 const SHOWN_OUTPUT_LINES = 6;
+/**
+ * How long after the user's last keystroke a waiting prompt is brought in
+ * front of them. Sooner, and what they were typing lands in the prompt.
+ */
+const FORWARD_AFTER_IDLE_MS = 3_000;
 
-function getStatus(connectionKey: string): TmuxReconnectStatus | null {
-  return getRuntime().store.getState().byConnection[connectionKey] ?? null;
+/**
+ * The connections one reconnection is for, the one it is filed under first.
+ *
+ * Usually just that one. Several when their tabs were saved with the same
+ * command: the command reaches one server, so it is run once for all of them
+ * and whichever of them it turns out to be is the one that is back.
+ */
+function membersOf(leaderKey: string): string[] {
+  return getRuntime().groups.get(leaderKey) ?? [leaderKey];
 }
 
-function setStatus(connectionKey: string, patch: Partial<TmuxReconnectStatus>) {
+/** The connection a reconnection covering this one is filed under. */
+function leaderOf(connectionKey: string): string {
+  for (const [leaderKey, members] of getRuntime().groups) {
+    if (members.includes(connectionKey)) {
+      return leaderKey;
+    }
+  }
+  return connectionKey;
+}
+
+/** One status for each reconnection, however many connections it covers. */
+function leaderStatuses(): TmuxReconnectStatus[] {
+  const followers = new Set<string>();
+  for (const [leaderKey, members] of getRuntime().groups) {
+    for (const member of members) {
+      if (member !== leaderKey) {
+        followers.add(member);
+      }
+    }
+  }
+  return Object.values(getRuntime().store.getState().byConnection).filter(
+    (status) => !followers.has(status.connectionKey)
+  );
+}
+
+function getStatus(leaderKey: string): TmuxReconnectStatus | null {
+  return getRuntime().store.getState().byConnection[leaderKey] ?? null;
+}
+
+/** Change what one connection's tabs are shown. */
+function patchStatusOf(connectionKey: string, patch: Partial<TmuxReconnectStatus>) {
   getRuntime().store.setState((state) => {
     const current = state.byConnection[connectionKey];
     if (!current) {
@@ -194,7 +268,7 @@ function setStatus(connectionKey: string, patch: Partial<TmuxReconnectStatus>) {
   });
 }
 
-function dropStatus(connectionKey: string) {
+function removeStatusOf(connectionKey: string) {
   getRuntime().store.setState((state) => {
     if (!state.byConnection[connectionKey]) {
       return state;
@@ -202,6 +276,21 @@ function dropStatus(connectionKey: string) {
     const { [connectionKey]: _dropped, ...rest } = state.byConnection;
     return { byConnection: rest };
   });
+}
+
+/** Change a reconnection's status, for every connection it covers. */
+function setStatus(leaderKey: string, patch: Partial<TmuxReconnectStatus>) {
+  for (const member of membersOf(leaderKey)) {
+    patchStatusOf(member, patch);
+  }
+}
+
+/** Forget a reconnection, for every connection it covered. */
+function dropStatus(leaderKey: string) {
+  for (const member of membersOf(leaderKey)) {
+    removeStatusOf(member);
+  }
+  getRuntime().groups.delete(leaderKey);
 }
 
 /** Stop whatever an attempt has pending, and make its late answers void. */
@@ -234,11 +323,11 @@ function isDisconnectedTabOf(session: TerminalSession, connectionKey: string): b
 }
 
 /**
- * Whether there is still something to reconnect: tabs of this connection that
- * are disconnected, and none that are connected. The tabs may have been
- * closed, or connected by hand in the meantime.
+ * Whether one connection still has something to reconnect: tabs that are
+ * disconnected, and none that are connected. The tabs may have been closed,
+ * or connected by hand in the meantime.
  */
-function stillNeedsReconnecting(connectionKey: string): boolean {
+function connectionNeedsReconnecting(connectionKey: string): boolean {
   let disconnected = false;
   for (const session of Object.values(useTerminalStore.getState().sessions)) {
     if (session.backendKind !== "tmux-window" || session.tmuxConnectionKey !== connectionKey) {
@@ -250,6 +339,47 @@ function stillNeedsReconnecting(connectionKey: string): boolean {
     disconnected = true;
   }
   return disconnected;
+}
+
+/** Whether any connection a reconnection covers still needs it. */
+function stillNeedsReconnecting(leaderKey: string): boolean {
+  return membersOf(leaderKey).some(connectionNeedsReconnecting);
+}
+
+/**
+ * Whether this connection's command is, right now, the way to a different
+ * session: some other connection's tabs were saved with the same command and
+ * are connected.
+ *
+ * A command reaches one server. When the server it reaches is not the one
+ * these tabs were in -- the machine has had its server replaced since -- then
+ * running it again cannot bring them back, and would only make a second
+ * connection to the session that is already up.
+ */
+export function reconnectCommandReachesAnotherSession(
+  sessions: Record<string, TerminalSession>,
+  connectionKey: string | null | undefined
+): boolean {
+  if (!connectionKey) {
+    return false;
+  }
+  let command: string | undefined;
+  for (const session of Object.values(sessions)) {
+    if (session.tmuxConnectionKey === connectionKey && session.tmuxReconnectCommand) {
+      command = session.tmuxReconnectCommand;
+      break;
+    }
+  }
+  if (!command) {
+    return false;
+  }
+  return Object.values(sessions).some(
+    (session) =>
+      session.backendKind === "tmux-window"
+      && Boolean(session.tmuxControlSessionId)
+      && session.tmuxConnectionKey !== connectionKey
+      && session.tmuxReconnectCommand === command
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -451,12 +581,13 @@ function isTabHidden(terminalId: string): boolean {
  * are put, and it has to be somewhere in the sidebar for a control session to
  * start on it at all.
  */
-function openReconnectTab(connectionKey: string): string | null {
+function openReconnectTab(leaderKey: string): string | null {
   const { nodes } = useProjectStore.getState();
   const { sessions } = useTerminalStore.getState();
+  const members = membersOf(leaderKey);
   let parentNodeId: string | null = null;
   for (const [terminalId, session] of Object.entries(sessions)) {
-    if (!isDisconnectedTabOf(session, connectionKey)) {
+    if (!members.some((member) => isDisconnectedTabOf(session, member))) {
       continue;
     }
     const parentId = findNodeByTerminalId(nodes, terminalId)?.node.parentId;
@@ -531,6 +662,7 @@ function closeReconnectTab(terminalId: string) {
     return;
   }
 
+  getRuntime().forwardedTabs.delete(terminalId);
   closeTerminal(terminalId).catch(() => {});
   disposeTerminalInstance(terminalId);
   if (nodeEntry) {
@@ -591,61 +723,66 @@ function retryDelayMs(attemptsSoFar: number): number {
   return RETRY_DELAYS_MS[index];
 }
 
-/** The connection is up; nothing is left to do but tidy. */
-function finishReconnection(connectionKey: string, connectedTerminalId: string | null) {
-  const status = getStatus(connectionKey);
-  endAttempts(connectionKey);
-  if (!status) {
-    return;
-  }
-  if (status.terminalId) {
-    if (status.terminalId === connectedTerminalId) {
-      releaseReconnectTab(status.terminalId);
-    } else {
-      // Connected some other way -- by hand, most likely -- while ours was
-      // still trying.
-      closeReconnectTab(status.terminalId);
-    }
-  }
-  dropStatus(connectionKey);
-  debugLog("tmux.reconnect", "reconnected", {
-    host: status.host,
-    attempts: status.attempt,
-    byOurTab: status.terminalId !== null && status.terminalId === connectedTerminalId,
-  });
-}
-
 /**
  * A transport has attached and said which server it reached.
  *
- * That ends a reconnection for that server however the attach came about. And
- * if the transport is a reconnection's own tab but the server is a different
- * one, the session being looked for is not there any more: the machine has a
- * new server where the old one was.
+ * That ends a reconnection covering that server, however the attach came
+ * about. Of the connections the reconnection covered, the one that was
+ * reached is back; for the others the session being looked for is not there
+ * any more -- the machine has a different server where theirs was. The same
+ * goes for all of them when a reconnection's own tab reached a server that is
+ * none of them.
  */
 function settleReconnectionsAfterAttach(transportTerminalId: string, connectionKey: string) {
-  for (const status of Object.values(getRuntime().store.getState().byConnection)) {
-    if (status.connectionKey === connectionKey) {
-      finishReconnection(connectionKey, transportTerminalId);
+  for (const status of leaderStatuses()) {
+    const leaderKey = status.connectionKey;
+    const members = membersOf(leaderKey);
+    const reachedOne = members.includes(connectionKey);
+    const byOurTab = status.terminalId === transportTerminalId;
+    if (!reachedOne && !byOurTab) {
       continue;
     }
-    if (status.terminalId === transportTerminalId) {
-      endAttempts(status.connectionKey);
-      releaseReconnectTab(transportTerminalId);
-      setStatus(status.connectionKey, {
+
+    endAttempts(leaderKey);
+    if (status.terminalId) {
+      if (byOurTab) {
+        // The tab is the connection now.
+        releaseReconnectTab(status.terminalId);
+      } else {
+        // Connected some other way -- by hand, most likely -- while ours was
+        // still trying.
+        closeReconnectTab(status.terminalId);
+      }
+    }
+    getRuntime().groups.delete(leaderKey);
+    for (const member of members) {
+      if (member === connectionKey) {
+        removeStatusOf(member);
+        continue;
+      }
+      patchStatusOf(member, {
         phase: "gone",
         slow: false,
+        prompt: null,
         nextAttemptAt: null,
         // The tab now carries the other server's tabs.
         terminalId: null,
         revealed: false,
         lastOutput: null,
       });
-      debugLog("tmux.reconnect", "reached the machine but found another session", {
-        host: status.host,
-      });
     }
+    debugLog(
+      "tmux.reconnect",
+      reachedOne ? "reconnected" : "reached the machine but found another session",
+      {
+        host: status.host,
+        attempts: status.attempt,
+        byOurTab,
+        sessionsNotFound: members.length - (reachedOne ? 1 : 0),
+      }
+    );
   }
+  advancePromptQueue();
 }
 
 function attemptFailed(connectionKey: string, generation: number, reason: string) {
@@ -690,11 +827,13 @@ function attemptFailed(connectionKey: string, generation: number, reason: string
     setStatus(connectionKey, {
       phase: gone ? "gone" : "stopped",
       slow: false,
+      prompt: null,
       nextAttemptAt: null,
       terminalId: keptTerminalId,
       revealed,
       lastOutput: output,
     });
+    advancePromptQueue();
     return;
   }
 
@@ -702,6 +841,7 @@ function attemptFailed(connectionKey: string, generation: number, reason: string
   setStatus(connectionKey, {
     phase: "waiting",
     slow: false,
+    prompt: null,
     nextAttemptAt: Date.now() + delayMs,
     terminalId: null,
     lastOutput: output,
@@ -710,6 +850,7 @@ function attemptFailed(connectionKey: string, generation: number, reason: string
     attempt.timer = null;
     beginAttempt(connectionKey);
   }, delayMs);
+  advancePromptQueue();
 }
 
 function schedulePoll(connectionKey: string, generation: number, delayMs: number) {
@@ -738,14 +879,26 @@ function pollAttempt(connectionKey: string, generation: number) {
 
   // Once control mode has started on the tab there is nothing to look for:
   // which server it reached is said when its windows are listed, and that is
-  // what ends this. Until then, the shell says when the command has returned.
-  if (
-    session.backendKind === "local"
-    && reconnectCommandHasEnded(readTerminalScrollbackText(terminalId, READ_LINES))
-  ) {
-    attemptFailed(connectionKey, generation, "command ended without attaching");
-    return;
+  // what ends this. Until then, the shell says when the command has returned,
+  // and the last line says whether it has stopped to ask for something.
+  if (session.backendKind === "local") {
+    const text = readTerminalScrollbackText(terminalId, READ_LINES);
+    if (reconnectCommandHasEnded(text)) {
+      attemptFailed(connectionKey, generation, "command ended without attaching");
+      return;
+    }
+    const prompt = findCredentialPrompt(text);
+    if (prompt !== status.prompt) {
+      setStatus(connectionKey, { prompt });
+      if (prompt !== null) {
+        // That it asked, and never what: a prompt can name the user.
+        debugLog("tmux.reconnect", "the command is asking for something", { host: status.host });
+      }
+    }
+  } else if (status.prompt !== null) {
+    setStatus(connectionKey, { prompt: null });
   }
+  advancePromptQueue();
 
   const elapsedMs = Date.now() - attempt.attemptStartedAt;
   if (elapsedMs >= GIVE_UP_AFTER_MS) {
@@ -758,6 +911,164 @@ function pollAttempt(connectionKey: string, generation: number) {
     setStatus(connectionKey, { slow: true });
   }
   schedulePoll(connectionKey, generation, elapsedMs >= SLOW_AFTER_MS ? SLOW_POLL_MS : POLL_MS);
+}
+
+/**
+ * Put a reconnection's tab in front of the user.
+ *
+ * @param byUser Whether they asked for it. A tab brought forward because its
+ *   command stopped at a prompt is remembered as such, so that once the
+ *   prompt is answered they can be put back where they were.
+ */
+function bringReconnectTabForward(leaderKey: string, byUser: boolean): boolean {
+  const status = getStatus(leaderKey);
+  const terminalId = status?.terminalId;
+  if (!status || !terminalId || !useTerminalStore.getState().sessions[terminalId]) {
+    return false;
+  }
+  const nodeEntry = findTabNode(terminalId);
+  if (!nodeEntry) {
+    return false;
+  }
+
+  const runtime = getRuntime();
+  if (byUser) {
+    runtime.forwardedTabs.delete(terminalId);
+  } else {
+    runtime.forwardedTabs.add(terminalId);
+  }
+  useProjectStore.getState().patchNode(nodeEntry.nodeId, { hidden: false });
+  releaseReconnectTab(terminalId);
+  setStatus(leaderKey, { revealed: true });
+
+  const projectState = useProjectStore.getState();
+  const projectId = findProjectIdForTerminal(
+    projectState.projects,
+    projectState.projectOrder,
+    projectState.nodes,
+    useTerminalStore.getState().sessions,
+    terminalId
+  );
+  if (projectId) {
+    projectState.setActiveProject(projectId);
+  }
+  useTerminalStore.getState().setActiveTerminal(terminalId);
+  focusTerminalInstance(terminalId);
+  debugLog("tmux.reconnect", byUser ? "showed the reconnect tab" : "brought a waiting prompt forward", {
+    host: status.host,
+    phase: status.phase,
+  });
+  return true;
+}
+
+/**
+ * Bring the next prompt that is waiting for the user in front of them, one
+ * at a time.
+ *
+ * After a restart every server's command can stop at a prompt within the same
+ * few seconds -- a passcode for each. Each sits in a tab nobody can see, so
+ * the first is brought forward, and the next when that one has been answered,
+ * and so on. The user is never taken from something they are typing, and
+ * never a second time once they have walked away from a prompt: after that
+ * the saved tabs say what is waiting and it is for them to ask.
+ */
+function advancePromptQueue() {
+  if (!isPrimaryClient()) {
+    return;
+  }
+  const runtime = getRuntime();
+  const { activeTerminalId, sessions } = useTerminalStore.getState();
+
+  if (runtime.promptInFront !== null) {
+    const inFront = getStatus(runtime.promptInFront);
+    const stillAsking =
+      inFront !== null
+      && inFront.phase === "connecting"
+      && inFront.prompt !== null
+      && inFront.terminalId !== null;
+    if (stillAsking && activeTerminalId === inFront.terminalId) {
+      // Being answered.
+      return;
+    }
+    if (stillAsking) {
+      runtime.autoForwardPaused = true;
+      debugLog("tmux.reconnect", "the user left a prompt; no more are brought forward", {
+        host: inFront.host,
+      });
+    }
+    runtime.promptInFront = null;
+  }
+
+  if (runtime.attempts.size === 0) {
+    // Nothing is under way, so there is nowhere left to go back to.
+    runtime.returnToTerminalId = null;
+    return;
+  }
+  if (runtime.autoForwardPaused) {
+    return;
+  }
+
+  const next = leaderStatuses().find(
+    (status) =>
+      status.phase === "connecting"
+      && status.prompt !== null
+      && status.terminalId !== null
+      && !status.revealed
+      && isTabHidden(status.terminalId)
+  );
+  if (!next) {
+    return;
+  }
+  const lookedAt = activeTerminalId ? sessions[activeTerminalId] : undefined;
+  if (lookedAt && Date.now() - lookedAt.lastUserInputAt < FORWARD_AFTER_IDLE_MS) {
+    // In the middle of typing something. Asked again at the next look.
+    return;
+  }
+
+  if (runtime.returnToTerminalId === null) {
+    runtime.returnToTerminalId = activeTerminalId;
+  }
+  if (bringReconnectTabForward(next.connectionKey, false)) {
+    runtime.promptInFront = next.connectionKey;
+  }
+}
+
+/**
+ * Where the user should be once a reconnection's tab has attached.
+ *
+ * - "default": wherever an attach normally leaves them -- on the server's
+ *   current window, if they were looking at the tab that attached. For a tab
+ *   that is not a reconnection's, or one they asked to be shown.
+ * - `stayOn`: this tab, whatever the server's current window is. For a
+ *   reconnection they never saw, that is the tab they are on. For one whose
+ *   prompt was brought to them, it is the tab they are on now if they have
+ *   moved, and otherwise the one they were taken from.
+ */
+export function reconnectFocusAfterAttach(
+  transportTerminalId: string
+): "default" | { stayOn: string } {
+  const status = Object.values(getRuntime().store.getState().byConnection).find(
+    (candidate) => candidate.terminalId === transportTerminalId
+  );
+  if (!status) {
+    return "default";
+  }
+  const runtime = getRuntime();
+  const { activeTerminalId, sessions } = useTerminalStore.getState();
+  const elsewhere = activeTerminalId !== null && activeTerminalId !== transportTerminalId;
+  if (!status.revealed) {
+    return elsewhere ? { stayOn: activeTerminalId } : "default";
+  }
+  if (!runtime.forwardedTabs.has(transportTerminalId)) {
+    return "default";
+  }
+  if (elsewhere) {
+    return { stayOn: activeTerminalId };
+  }
+  const back = runtime.returnToTerminalId;
+  return back !== null && back !== transportTerminalId && sessions[back]
+    ? { stayOn: back }
+    : "default";
 }
 
 /**
@@ -834,6 +1145,7 @@ function beginAttempt(connectionKey: string) {
     phase: "connecting",
     attempt: status.attempt + 1,
     slow: false,
+    prompt: null,
     nextAttemptAt: null,
     terminalId,
   });
@@ -856,34 +1168,55 @@ function beginAttempt(connectionKey: string) {
   );
 }
 
-function startReconnection(connectionKey: string, command: string, reason: string, delayMs = 0) {
+/**
+ * Start reconnecting, with one command, the connections it was saved for.
+ *
+ * @param connectionKeys The connections whose tabs carry the command; the
+ *   reconnection is filed under the first.
+ */
+function startReconnection(
+  connectionKeys: readonly string[],
+  command: string,
+  reason: string,
+  delayMs = 0
+) {
   const runtime = getRuntime();
-  const server = parseTmuxConnectionKey(connectionKey);
-  const previous = getStatus(connectionKey);
-  endAttempts(connectionKey);
-  // The tab of an attempt this overtakes may have its command still running.
-  // Closed if it is still ours; left to whoever has it otherwise.
-  if (previous?.terminalId && !previous.revealed) {
-    closeReconnectTab(previous.terminalId);
+  const leaderKey = connectionKeys[0];
+  // Whatever was under way or left standing for any of them is overtaken.
+  // The tab of an attempt may have its command still running: closed if it
+  // is still ours, left to whoever has it otherwise.
+  for (const connectionKey of connectionKeys) {
+    const previousLeader = leaderOf(connectionKey);
+    const previous = getStatus(previousLeader);
+    endAttempts(previousLeader);
+    if (previous?.terminalId && !previous.revealed) {
+      closeReconnectTab(previous.terminalId);
+    }
+    dropStatus(previousLeader);
   }
 
-  runtime.store.setState((state) => ({
-    byConnection: {
-      ...state.byConnection,
-      [connectionKey]: {
-        connectionKey,
-        host: server?.host ?? "",
-        command,
-        phase: "waiting",
-        attempt: 0,
-        slow: false,
-        nextAttemptAt: Date.now() + delayMs,
-        terminalId: null,
-        revealed: false,
-        lastOutput: null,
-      },
-    },
-  }));
+  const statuses: Record<string, TmuxReconnectStatus> = {};
+  for (const connectionKey of connectionKeys) {
+    statuses[connectionKey] = {
+      connectionKey,
+      host: parseTmuxConnectionKey(connectionKey)?.host ?? "",
+      command,
+      phase: "waiting",
+      attempt: 0,
+      slow: false,
+      prompt: null,
+      nextAttemptAt: Date.now() + delayMs,
+      terminalId: null,
+      revealed: false,
+      lastOutput: null,
+    };
+  }
+  runtime.store.setState((state) => ({ byConnection: { ...state.byConnection, ...statuses } }));
+  if (connectionKeys.length > 1) {
+    runtime.groups.set(leaderKey, [...connectionKeys]);
+  }
+  // Someone asked, or the app has just started: prompts come forward again.
+  runtime.autoForwardPaused = false;
   runtime.lastGeneration += 1;
   const attempt: AttemptRuntime = {
     timer: null,
@@ -891,16 +1224,38 @@ function startReconnection(connectionKey: string, command: string, reason: strin
     attemptStartedAt: Date.now(),
     firstAttemptAt: Date.now() + delayMs,
   };
-  runtime.attempts.set(connectionKey, attempt);
+  runtime.attempts.set(leaderKey, attempt);
   debugLog("tmux.reconnect", "reconnection started", {
-    host: server?.host ?? null,
+    host: statuses[leaderKey].host || null,
     reason,
     delayMs,
+    savedSessions: connectionKeys.length,
   });
   attempt.timer = setTimeout(() => {
     attempt.timer = null;
-    beginAttempt(connectionKey);
+    beginAttempt(leaderKey);
   }, delayMs);
+}
+
+/**
+ * The connections whose saved tabs carry this command and have nothing
+ * behind them, in the order their tabs are found.
+ */
+function disconnectedConnectionsWithCommand(command: string): string[] {
+  const found: string[] = [];
+  for (const session of Object.values(useTerminalStore.getState().sessions)) {
+    const connectionKey = session.tmuxConnectionKey;
+    if (
+      session.backendKind === "tmux-window"
+      && connectionKey
+      && session.tmuxReconnectCommand === command
+      && !found.includes(connectionKey)
+      && connectionNeedsReconnecting(connectionKey)
+    ) {
+      found.push(connectionKey);
+    }
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -911,17 +1266,23 @@ function startReconnection(connectionKey: string, command: string, reason: strin
  * Reconnect one server's saved tabs now, starting over if attempts were
  * already under way or had stopped. What the button on a saved tab does.
  *
- * @returns Whether there was anything to do it with.
+ * @returns Whether there was anything to do it with. There is not when the
+ *   command is already the way to a different session that is connected:
+ *   running it again would reach that one.
  */
 export function reconnectTmuxConnection(connectionKey: string, reason = "asked"): boolean {
   if (!isPrimaryClient()) {
     return false;
   }
   const command = reconnectCommandForConnection(connectionKey);
-  if (!command || !stillNeedsReconnecting(connectionKey)) {
+  if (!command || !connectionNeedsReconnecting(connectionKey)) {
     return false;
   }
-  startReconnection(connectionKey, command, reason);
+  if (reconnectCommandReachesAnotherSession(useTerminalStore.getState().sessions, connectionKey)) {
+    return false;
+  }
+  const others = disconnectedConnectionsWithCommand(command).filter((key) => key !== connectionKey);
+  startReconnection([connectionKey, ...others], command, reason);
   return true;
 }
 
@@ -931,35 +1292,7 @@ export function reconnectTmuxConnection(connectionKey: string, reason = "asked")
  * ordinary tab, and nothing more is typed into it.
  */
 export function showTmuxReconnectTab(connectionKey: string): boolean {
-  const status = getStatus(connectionKey);
-  const terminalId = status?.terminalId;
-  if (!terminalId || !useTerminalStore.getState().sessions[terminalId]) {
-    return false;
-  }
-  const nodeEntry = findTabNode(terminalId);
-  if (!nodeEntry) {
-    return false;
-  }
-
-  useProjectStore.getState().patchNode(nodeEntry.nodeId, { hidden: false });
-  releaseReconnectTab(terminalId);
-  setStatus(connectionKey, { revealed: true });
-
-  const projectState = useProjectStore.getState();
-  const projectId = findProjectIdForTerminal(
-    projectState.projects,
-    projectState.projectOrder,
-    projectState.nodes,
-    useTerminalStore.getState().sessions,
-    terminalId
-  );
-  if (projectId) {
-    projectState.setActiveProject(projectId);
-  }
-  useTerminalStore.getState().setActiveTerminal(terminalId);
-  focusTerminalInstance(terminalId);
-  debugLog("tmux.reconnect", "showed the reconnect tab", { host: status.host, phase: status.phase });
-  return true;
+  return bringReconnectTabForward(leaderOf(connectionKey), true);
 }
 
 /**
@@ -1013,30 +1346,49 @@ export function reconnectSavedTmuxConnections(reason: string): number {
   }
   closeLeftoverReconnectTabs();
 
-  const commands = new Map<string, string>();
+  // By command, not by connection: tabs saved under several server
+  // identities with one command are all asking for the same connection, and
+  // a command that is already connected under some identity has nothing more
+  // to give the others.
+  const byCommand = new Map<string, string[]>();
   const connected = new Set<string>();
+  const connectedCommands = new Set<string>();
   for (const session of Object.values(useTerminalStore.getState().sessions)) {
     if (session.backendKind !== "tmux-window" || !session.tmuxConnectionKey) {
       continue;
     }
     if (session.tmuxControlSessionId) {
       connected.add(session.tmuxConnectionKey);
-    } else if (session.tmuxReconnectCommand && !commands.has(session.tmuxConnectionKey)) {
-      commands.set(session.tmuxConnectionKey, session.tmuxReconnectCommand);
+      if (session.tmuxReconnectCommand) {
+        connectedCommands.add(session.tmuxReconnectCommand);
+      }
+    } else if (session.tmuxReconnectCommand) {
+      const keys = byCommand.get(session.tmuxReconnectCommand) ?? [];
+      if (!keys.includes(session.tmuxConnectionKey)) {
+        keys.push(session.tmuxConnectionKey);
+      }
+      byCommand.set(session.tmuxReconnectCommand, keys);
     }
   }
 
   let started = 0;
-  for (const [connectionKey, command] of commands) {
-    if (connected.has(connectionKey) || getRuntime().attempts.has(connectionKey)) {
+  let savedSessions = 0;
+  for (const [command, keys] of byCommand) {
+    const waiting = keys.filter((key) => !connected.has(key));
+    savedSessions += waiting.length;
+    if (
+      waiting.length === 0
+      || connectedCommands.has(command)
+      || waiting.some((key) => getRuntime().attempts.has(leaderOf(key)))
+    ) {
       continue;
     }
-    startReconnection(connectionKey, command, reason, started * LAUNCH_STAGGER_MS);
+    startReconnection(waiting, command, reason, started * LAUNCH_STAGGER_MS);
     started += 1;
   }
   debugLog("tmux.reconnect", "looked for saved tabs to reconnect", {
     reason,
-    serversWithSavedTabs: commands.size,
+    serversWithSavedTabs: savedSessions,
     started,
   });
   listenForEvents();
@@ -1060,7 +1412,7 @@ function listenForEvents() {
   }
   runtime.listening = true;
   window.addEventListener("online", () => {
-    for (const status of Object.values(getRuntime().store.getState().byConnection)) {
+    for (const status of leaderStatuses()) {
       // Not one the user has taken over, and not one where the machine was
       // reached and the session was not there.
       if (status.phase === "stopped" && !status.revealed) {
@@ -1069,7 +1421,7 @@ function listenForEvents() {
     }
   });
   void onTerminalExit((payload) => {
-    for (const status of Object.values(getRuntime().store.getState().byConnection)) {
+    for (const status of leaderStatuses()) {
       const attempt = getRuntime().attempts.get(status.connectionKey);
       if (
         attempt
@@ -1127,5 +1479,10 @@ export function resetTmuxReconnectForTests() {
   }
   runtime.commandsByConnection.clear();
   runtime.recordedTransports.clear();
+  runtime.groups.clear();
+  runtime.forwardedTabs.clear();
+  runtime.promptInFront = null;
+  runtime.returnToTerminalId = null;
+  runtime.autoForwardPaused = false;
   runtime.store.setState({ byConnection: {} });
 }

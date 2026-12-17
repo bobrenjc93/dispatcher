@@ -341,12 +341,29 @@ restart of that machine ends is the connection — the `ssh` or `et` that carrie
   minute — for ten minutes, and again whenever the network comes back. If the
   server says the session is not there any more, it stops at once and says so.
 
-Each saved tab shows where this stands: the command, the attempt, and the end
-of what a failed attempt printed. **Show connection** brings the hidden tab to
-the front for a password or second-factor prompt; from then on it is an
-ordinary tab and Dispatcher types nothing more into it. **Reconnect** starts
-over. A tab whose connection ends while Dispatcher is running is not
-reconnected by itself, but has the same **Reconnect** button.
+Reaching a machine afresh is when it asks who you are, so a command often
+stops at a prompt: a password, a Duo passcode, a host key to accept. The tab
+it stopped in is brought in front of you as soon as the prompt appears. With
+several servers the prompts come one at a time, the next when you have
+answered the last, and after the final one you are put back on the tab you
+started from. A prompt waits for a three-second pause in your typing before
+it takes the screen, and once you have walked away from one, no more are
+brought forward: the saved tabs say which servers are waiting, and **Show
+connection** brings a prompt up when you want it.
+
+Each saved tab shows where its server stands: the command, the attempt, the
+prompt it is waiting at, or the end of what a failed attempt printed. A tab
+shown with **Show connection** is an ordinary tab from then on, and
+Dispatcher types nothing more into it. **Reconnect** starts over. A tab whose
+connection ends while Dispatcher is running is not reconnected by itself, but
+has the same **Reconnect** button.
+
+A command reaches one server. Tabs saved under several sessions with the same
+command — a machine whose tmux server has been replaced since the older tabs
+were saved — are reconnected with one run of it, and one prompt. The session
+it reaches comes back; the other tabs say their session is gone and offer
+nothing to press, since running the command again would only reach the same
+one.
 
 The command is typed into your login shell, so it lands in the shell's history
 unless the shell ignores lines that start with a space.
