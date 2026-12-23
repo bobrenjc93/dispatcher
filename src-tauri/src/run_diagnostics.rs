@@ -39,6 +39,30 @@ fn marker_pid(path: &Path) -> Option<u32> {
         .ok()
 }
 
+/// The run markers of other processes that are still running, with what each
+/// marker says. A marker's process id may since have been reused by something
+/// that is not Dispatcher; the caller has to check.
+pub fn other_live_run_markers() -> Vec<(u32, String)> {
+    let log_path = crate::debug_log::debug_log_path();
+    let Some(dir) = log_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let pid = marker_pid(&path)?;
+            if pid == std::process::id() || !process_is_running(pid) {
+                return None;
+            }
+            Some((pid, fs::read_to_string(&path).unwrap_or_default()))
+        })
+        .collect()
+}
+
 pub fn mark_run_started() -> Option<RunMarker> {
     let log_path = crate::debug_log::debug_log_path();
     let dir = log_path.parent()?;

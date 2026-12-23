@@ -14,6 +14,7 @@ mod renderer_watchdog;
 mod replication;
 mod run_diagnostics;
 mod session_recorder;
+mod single_instance;
 mod tailscale;
 mod web_content;
 mod web_push;
@@ -143,6 +144,19 @@ pub fn run() {
     let process_started_at = Instant::now();
     install_panic_hook();
     let _ = debug_log::init_debug_log();
+    // Before anything that another running Dispatcher would feel: the run
+    // marker, the terminal daemon, the web port and its Tailscale mapping.
+    let _instance_lock = match single_instance::claim() {
+        single_instance::Claim::Ours(lock) => Some(lock),
+        single_instance::Claim::Taken(running) => single_instance::refuse_to_start(&running),
+        single_instance::Claim::Unavailable(reason) => {
+            let _ = debug_log::append_debug_log(&format!(
+                "[backend:startup] could not check for another running Dispatcher ({}), starting anyway",
+                reason
+            ));
+            None
+        }
+    };
     let run_marker = run_diagnostics::mark_run_started();
     run_diagnostics::log_legacy_webkit_storage_health();
     let _ = debug_log::append_debug_log(&format!(

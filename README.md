@@ -466,6 +466,27 @@ also the automatic fallback: if the daemon cannot be started or reached,
 Dispatcher runs them in-process rather than leaving you with no terminals, and
 says which it chose in the diagnostic log.
 
+### One Dispatcher at a time
+
+Opening Dispatcher while one is already running does not start a second. It
+says that one is already open — which build, which version, how long it has
+been up — brings that one to the front, and exits with status 1. On macOS the
+message is an alert; on Linux and Windows it goes to stderr and the diagnostic
+log.
+
+Two at once looked like one app misbehaving: two development builds share a
+daemon and a saved workspace and overwrote each other's tab layout, and
+whichever started last took the web port's Tailscale mapping, so a phone
+mirrored a window nobody was looking at. A development build and the installed
+app count as the same app here. They keep separate workspaces, but each would
+take the web port from the other.
+
+The running Dispatcher holds a lock on `dispatcher-instance.lock`, next to the
+diagnostic log. The lock belongs to the process and goes when it does, so a
+crash leaves nothing to clean up. The daemon does not hold it, and `tauri dev`
+restarting the app after a Rust change is not a second Dispatcher: the old one
+is given a moment to finish exiting.
+
 ### When a tmux attach goes silent
 
 `tmux -CC` normally answers within milliseconds. Dispatcher watches for a
