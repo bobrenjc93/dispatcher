@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { debugLog } from "./lib/debugLog";
 import { initWebBridge, isWebClient, onBridgeReattach } from "./lib/webBridge";
 import { startRendererHeartbeat } from "./lib/rendererHeartbeat";
+import { startDroppingPerformanceMeasures } from "./lib/performanceMeasures";
 import { forgetRequestedSnapshots } from "./lib/replication";
 import { useMirrorHydrationStore } from "./stores/useMirrorHydrationStore";
 import App from "./App";
@@ -58,6 +59,7 @@ void initWebBridge().then(() => {
     href: window.location.href,
   });
   startRendererHeartbeat();
+  startDroppingPerformanceMeasures();
 
   const root = ReactDOM.createRoot(document.getElementById("root")!);
   // Bumped to rebuild the tree from scratch. A replica's terminal output
